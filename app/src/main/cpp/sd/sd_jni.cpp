@@ -26,6 +26,7 @@ struct SdHandle {
 std::mutex g_generate_mutex;
 std::mutex g_state_mutex;
 std::mutex g_log_mutex;
+std::mutex g_progress_mutex;
 std::deque<std::string> g_log_lines;
 std::unordered_set<SdHandle*> g_live_handles;
 JavaVM* g_vm = nullptr;
@@ -37,6 +38,37 @@ struct ProgressTarget {
 ProgressTarget g_progress;
 sd_ctx_t* g_active_ctx = nullptr;
 
+jstring new_utf8_jstring(JNIEnv* env, const std::string& utf8) {
+    jclass strCls = env->FindClass("java/lang/String");
+    jmethodID ctor = strCls ? env->GetMethodID(strCls, "<init>", "([BLjava/lang/String;)V") : nullptr;
+    if (!strCls || !ctor) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return env->NewStringUTF("");
+    }
+    const jsize len = static_cast<jsize>(utf8.size());
+    jbyteArray bytes = env->NewByteArray(len);
+    jstring charset = env->NewStringUTF("UTF-8");
+    if (!bytes || !charset) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (bytes) env->DeleteLocalRef(bytes);
+        if (charset) env->DeleteLocalRef(charset);
+        env->DeleteLocalRef(strCls);
+        return env->NewStringUTF("");
+    }
+    if (len > 0) {
+        env->SetByteArrayRegion(bytes, 0, len, reinterpret_cast<const jbyte*>(utf8.data()));
+    }
+    jstring out = static_cast<jstring>(env->NewObject(strCls, ctor, bytes, charset));
+    env->DeleteLocalRef(bytes);
+    env->DeleteLocalRef(charset);
+    env->DeleteLocalRef(strCls);
+    if (!out || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return env->NewStringUTF("");
+    }
+    return out;
+}
+
 void on_log(sd_log_level_t level, const char* text, void*) {
     if (!text) return;
     int priority = level >= SD_LOG_ERROR ? ANDROID_LOG_ERROR : level >= SD_LOG_WARN ? ANDROID_LOG_WARN : ANDROID_LOG_INFO;
@@ -47,15 +79,25 @@ void on_log(sd_log_level_t level, const char* text, void*) {
 }
 
 void on_progress(int step, int steps, float, void*) {
-    if (!g_vm || !g_progress.listener || !g_progress.on_step) return;
+    jobject listener = nullptr;
+    jmethodID on_step = nullptr;
     JNIEnv* env = nullptr;
     bool attached = false;
-    if (g_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
-        if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
-        attached = true;
+    {
+        std::lock_guard<std::mutex> lock(g_progress_mutex);
+        if (!g_vm || !g_progress.listener || !g_progress.on_step) return;
+        if (g_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+            if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+            attached = true;
+        }
+        listener = env->NewLocalRef(g_progress.listener);
+        on_step = g_progress.on_step;
     }
-    env->CallVoidMethod(g_progress.listener, g_progress.on_step, step, steps);
-    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (listener && on_step) {
+        env->CallVoidMethod(listener, on_step, step, steps);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    if (listener) env->DeleteLocalRef(listener);
     if (attached) g_vm->DetachCurrentThread();
 }
 
@@ -88,7 +130,9 @@ Java_org_fossistant_assistant_engine_ImageGenEngine_nativeLoad(
         sd_ctx_params_init(&params);
         params.model_path = model.c_str();
         params.taesd_path = taesd.empty() ? nullptr : taesd.c_str();
-        params.n_threads = nThreads > 0 ? nThreads : sd_get_num_physical_cores();
+        const int physical = sd_get_num_physical_cores();
+        // Cap default threads at 4 to avoid slow E-core barrier stalls on big.LITTLE Android SoCs.
+        params.n_threads = nThreads > 0 ? nThreads : (physical > 4 ? 4 : (physical > 0 ? physical : 2));
         // Weights stay in the page cache instead of a second copy in the heap.
         params.enable_mmap = true;
         // Smaller attention buffers in the UNet: lower peak RAM on 8 GB phones.
@@ -144,6 +188,9 @@ Java_org_fossistant_assistant_engine_ImageGenEngine_nativeGenerate(
     jobject listener) {
     auto* handle = reinterpret_cast<SdHandle*>(handlePtr);
     if (!handle) return nullptr;
+    if (width <= 0 || height <= 0 || width > 2048 || height > 2048 || steps <= 0 || steps > 200) {
+        return nullptr;
+    }
     std::lock_guard<std::mutex> lock(g_generate_mutex);
     sd_ctx_t* ctx = nullptr;
     bool tiny_vae = false;
@@ -200,10 +247,12 @@ Java_org_fossistant_assistant_engine_ImageGenEngine_nativeGenerate(
     }
 
     if (listener) {
+        std::lock_guard<std::mutex> progress_lock(g_progress_mutex);
         jclass cls = env->GetObjectClass(listener);
-        g_progress.on_step = env->GetMethodID(cls, "onStep", "(II)V");
+        g_progress.on_step = cls ? env->GetMethodID(cls, "onStep", "(II)V") : nullptr;
         g_progress.listener = env->NewGlobalRef(listener);
-        env->DeleteLocalRef(cls);
+        if (cls) env->DeleteLocalRef(cls);
+        if (env->ExceptionCheck()) env->ExceptionClear();
     }
     sd_cancel_generation(ctx, SD_CANCEL_RESET);
     {
@@ -218,8 +267,11 @@ Java_org_fossistant_assistant_engine_ImageGenEngine_nativeGenerate(
         std::lock_guard<std::mutex> state_lock(g_state_mutex);
         g_active_ctx = nullptr;
     }
-    if (g_progress.listener) env->DeleteGlobalRef(g_progress.listener);
-    g_progress = {};
+    {
+        std::lock_guard<std::mutex> progress_lock(g_progress_mutex);
+        if (g_progress.listener) env->DeleteGlobalRef(g_progress.listener);
+        g_progress = {};
+    }
 
     jbyteArray out = nullptr;
     if (ok && result && result->count > 0) {
@@ -262,5 +314,5 @@ Java_org_fossistant_assistant_engine_ImageGenEngine_nativeRecentLog(JNIEnv* env,
         joined += line;
         if (joined.empty() || joined.back() != '\n') joined += '\n';
     }
-    return env->NewStringUTF(joined.c_str());
+    return new_utf8_jstring(env, joined);
 }

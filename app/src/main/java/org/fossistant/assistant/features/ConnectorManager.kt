@@ -36,7 +36,9 @@ class ConnectorManager(
 ) {
     private val http = org.fossistant.assistant.util.SharedHttp.client.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
     private val json = Json { ignoreUnknownKeys = true }
     private val requestIds = AtomicInteger(1)
@@ -48,7 +50,12 @@ class ConnectorManager(
 
     /** Connects to [connector], lists its tools and saves them. Returns the updated connector. */
     suspend fun refresh(connector: Connector): Connector = withContext(Dispatchers.IO) {
-        val securedInput = connector.copy(token = SecretCipher.encrypt(connector.token.trim()))
+        val rawToken = connector.token.trim()
+        val encryptedToken = SecretCipher.encryptOrNull(rawToken)
+        if (rawToken.isNotBlank() && encryptedToken == null) {
+            return@withContext connector.copy(lastError = "Secure storage unavailable; could not encrypt token.")
+        }
+        val securedInput = connector.copy(token = encryptedToken.orEmpty())
         val updated = try {
             sessions.remove(securedInput.id)
             val tools = mutableListOf<ConnectorTool>()
@@ -80,7 +87,14 @@ class ConnectorManager(
     }
 
     fun save(connector: Connector) {
-        store.upsert(connector.copy(token = SecretCipher.encrypt(connector.token.trim())))
+        val rawToken = connector.token.trim()
+        val encrypted = SecretCipher.encryptOrNull(rawToken)
+        if (rawToken.isNotBlank() && encrypted == null) {
+            store.upsert(connector.copy(token = "", lastError = "Secure storage unavailable; token was not saved."))
+            publishToolSummary()
+            return
+        }
+        store.upsert(connector.copy(token = encrypted.orEmpty()))
         publishToolSummary()
     }
 
@@ -218,8 +232,9 @@ class ConnectorManager(
                     when {
                         line.startsWith("data:") -> {
                             val chunk = line.removePrefix("data:").trim()
-                            if (data.length + chunk.length <= MAX_HTTP_RESPONSE_BYTES) {
-                                data.append(chunk)
+                            val sep = if (data.isNotEmpty()) "\n" else ""
+                            if (data.length + sep.length + chunk.length <= MAX_HTTP_RESPONSE_BYTES) {
+                                data.append(sep).append(chunk)
                             }
                         }
                         line.isEmpty() && data.isNotEmpty() -> {

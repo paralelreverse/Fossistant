@@ -58,7 +58,9 @@ class PhotoSearch(private val client: OkHttpClient) {
             .build()
         val call = client.newCall(request)
         call.timeout().timeout(remaining, TimeUnit.MILLISECONDS)
-        return call.execute().use { response -> if (response.isSuccessful) response.body?.string() else null }
+        return call.execute().use { response ->
+            if (response.isSuccessful) org.fossistant.assistant.util.SharedHttp.readCappedText(response.body, 512 * 1024) else null
+        }
     }
 
     companion object {

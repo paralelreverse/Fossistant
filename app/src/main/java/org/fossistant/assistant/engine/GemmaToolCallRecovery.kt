@@ -131,7 +131,8 @@ class ToolSetInvoker(toolSet: FossistantGemmaToolSet) {
             val args = mutableMapOf<kotlin.reflect.KParameter, Any?>()
             fn.instanceParameter?.let { args[it] = entry.owner }
             fn.valueParameters.forEach { param ->
-                val raw = arguments[param.name].orEmpty().trim()
+                val snakeName = param.name?.replace(Regex("([a-z0-9])([A-Z])"), "$1_$2")?.lowercase()
+                val raw = (arguments[param.name] ?: snakeName?.let { arguments[it] }).orEmpty().trim()
                 args[param] = when (param.type.classifier) {
                     Int::class -> raw.toDoubleOrNull()?.toInt() ?: 0
                     Long::class -> raw.toDoubleOrNull()?.toLong() ?: 0L

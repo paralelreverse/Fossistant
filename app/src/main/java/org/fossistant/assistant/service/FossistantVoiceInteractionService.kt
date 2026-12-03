@@ -66,8 +66,27 @@ class FossistantVoiceInteractionService : VoiceInteractionService() {
      */
     override fun onReady() {
         super.onReady()
+        activeService = this
         VoiceWakeWordService.startIfEnabled(this)
     }
+
+    override fun onShutdown() {
+        if (activeService === this) activeService = null
+        super.onShutdown()
+    }
+
+    override fun onDestroy() {
+        if (activeService === this) activeService = null
+        super.onDestroy()
+    }
+
+    fun triggerAssistSession(): Boolean = runCatching {
+        showSession(
+            Bundle().apply { putBoolean("voice_trigger", true) },
+            VoiceInteractionSession.SHOW_WITH_ASSIST or VoiceInteractionSession.SHOW_WITH_SCREENSHOT
+        )
+        true
+    }.getOrDefault(false)
 
     override fun onLaunchVoiceAssistFromKeyguard() {
         super.onLaunchVoiceAssistFromKeyguard()
@@ -77,6 +96,12 @@ class FossistantVoiceInteractionService : VoiceInteractionService() {
                 VoiceInteractionSession.SHOW_WITH_ASSIST or VoiceInteractionSession.SHOW_WITH_SCREENSHOT
             )
         }
+    }
+
+    companion object {
+        @Volatile
+        var activeService: FossistantVoiceInteractionService? = null
+            private set
     }
 }
 
@@ -368,6 +393,7 @@ class FossistantVoiceInteractionSession(context: Context) :
         }
         store.clear()
         directActionExecutor.shutdownNow()
+        activeDirectActions.clear()
         if (activeSession === this) {
             activeSession = null
         }
@@ -416,11 +442,31 @@ class FossistantVoiceInteractionSession(context: Context) :
     override fun onHandleScreenshot(screenshot: Bitmap?) {
         super.onHandleScreenshot(screenshot)
         if (screenshot != null) {
-            // Downscale & compress to JPEG in-memory so Gemma 4 E2B Vision can inspect the screen
-            val bos = ByteArrayOutputStream(32_768)
-            screenshot.compress(Bitmap.CompressFormat.JPEG, 80, bos)
-            FossistantApp.lastCapturedScreenshotJpeg = bos.toByteArray()
-            FossistantApp.lastCapturedScreenshotAtMs = System.currentTimeMillis()
+            // Copy & cap on caller thread while the framework Bitmap is valid, then JPEG-compress on IO.
+            val maxDim = 1280
+            val copy = runCatching {
+                val scale = minOf(1f, maxDim.toFloat() / maxOf(screenshot.width, screenshot.height).coerceAtLeast(1))
+                if (scale < 1f) {
+                    Bitmap.createScaledBitmap(
+                        screenshot,
+                        (screenshot.width * scale).toInt().coerceAtLeast(1),
+                        (screenshot.height * scale).toInt().coerceAtLeast(1),
+                        true
+                    )
+                } else {
+                    screenshot.copy(Bitmap.Config.ARGB_8888, false)
+                }
+            }.getOrNull() ?: return
+            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val bos = ByteArrayOutputStream(32_768)
+                    copy.compress(Bitmap.CompressFormat.JPEG, 82, bos)
+                    FossistantApp.lastCapturedScreenshotJpeg = bos.toByteArray()
+                    FossistantApp.lastCapturedScreenshotAtMs = System.currentTimeMillis()
+                } finally {
+                    copy.recycle()
+                }
+            }
         }
     }
 
@@ -489,6 +535,7 @@ class FossistantVoiceInteractionSession(context: Context) :
 
     override fun onHide() {
         isSessionShown = false
+        activeDirectActions.clear()
         viewModel.stopVoiceAndTts()
         viewModel.resetLiveCameraSession()
         if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
@@ -509,6 +556,8 @@ class FossistantVoiceInteractionSession(context: Context) :
             private set
 
         val activeDirectActions = CopyOnWriteArrayList<DirectAction>()
+
+        fun activeDirectActionNames(): List<String> = activeDirectActions.map { it.id }
 
         fun dismissActiveSession() {
             runCatching { activeSession?.hide() }
@@ -538,6 +587,10 @@ class FossistantRecognitionService : RecognitionService() {
     }
 
     override fun onStartListening(intent: Intent?, listener: Callback?) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            runCatching { listener?.error(android.speech.SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) }
+            return
+        }
         listener?.readyForSpeech(Bundle.EMPTY)
         listener?.beginningOfSpeech()
         val langCode = intent?.getStringExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE) ?: "en"
@@ -546,6 +599,10 @@ class FossistantRecognitionService : RecognitionService() {
         sttEngine?.startListening(
             scope = serviceScope,
             language = supportedLang,
+            continuous = false,
+            onError = {
+                runCatching { listener?.error(android.speech.SpeechRecognizer.ERROR_AUDIO) }
+            },
             onPartial = { partial ->
                 val bundle = Bundle().apply {
                     putStringArrayList(
@@ -584,7 +641,7 @@ class FossistantRecognitionService : RecognitionService() {
         val engine = sttEngine
         engine?.stopListening()
         if (ownsSttEngine && engine != null) {
-            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            FossistantApp.instance?.appScope?.launch(kotlinx.coroutines.Dispatchers.IO) {
                 engine.releaseWhisper()
             }
         }

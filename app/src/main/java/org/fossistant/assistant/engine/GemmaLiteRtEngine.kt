@@ -82,6 +82,10 @@ class GemmaLiteRtEngine(
     private var visionWarmupJob: Job? = null
     private var deferredReleaseJob: Job? = null
 
+    init {
+        memoryManager.onMemoriesChanged = { notifyMemoriesChanged() }
+    }
+
     @Volatile
     private var engine: Engine? = null
 
@@ -147,6 +151,28 @@ class GemmaLiteRtEngine(
 
     private val _currentTokPerSec = MutableStateFlow(0f)
     val currentTokPerSec: StateFlow<Float> = _currentTokPerSec.asStateFlow()
+
+    private val _contextUsage = MutableStateFlow(0 to PrimaryLlmModel.GEMMA_4_E2B.startContextTokens)
+    /** Pair of (used tokens, active context capacity). */
+    val contextUsage: StateFlow<Pair<Int, Int>> = _contextUsage.asStateFlow()
+
+    @Volatile
+    var generationTemperature: Float = 0.7f
+        set(value) {
+            val clamped = value.coerceIn(0.1f, 1.4f)
+            if (field != clamped) pendingConversationRecreate = true
+            field = clamped
+        }
+
+    @Volatile
+    var maxContextTokensCap: Int = 0
+        set(value) {
+            field = value
+            val effective = effectiveContextCap(activeModel.maxContextTokens, isDeviceUnder12GbRam(), value)
+            if (!isNativeModelLoaded) {
+                _contextUsage.value = 0 to minOf(activeModel.startContextTokens, effective)
+            }
+        }
 
     @Volatile
     var aiName: String = "Fossistant"
@@ -392,13 +418,22 @@ class GemmaLiteRtEngine(
         /** Tools whose result Gemma should put into words (the rest answer with their own short summary). */
         val TOOLS_NEEDING_ANSWER = setOf(
             "search_web", "read_webpage", "get_weather", "get_calendar_events", "get_daily_briefing",
-            "read_notifications", "use_connector", "assistant_feature", "find_app_actions", "control_screen"
+            "read_notifications", "read_notes", "use_connector", "assistant_feature", "find_app_actions", "control_screen"
         )
         private const val DEGENERATE_RUN = 48
 
         /** When fewer tokens than this are free, the context window doubles (up to the model / phone limit). */
         private const val CONTEXT_GROW_FREE_TOKENS = 2048
         private const val MAX_CONTEXT_TOKENS_SMALL_RAM = 16384
+
+        internal fun effectiveContextCap(modelMax: Int, isUnder12GbRam: Boolean, userCap: Int): Int {
+            val deviceCap = minOf(modelMax, if (isUnder12GbRam) MAX_CONTEXT_TOKENS_SMALL_RAM else modelMax)
+            return if (userCap > 0) {
+                minOf(deviceCap, userCap).coerceAtLeast(PrimaryLlmModel.GEMMA_4_E2B.startContextTokens)
+            } else {
+                deviceCap
+            }
+        }
         // Share of the context window a rebuilt Conversation may spend on replayed history.
         private const val HISTORY_CONTEXT_FRACTION = 0.30f
         private const val CONFIRMATION_TTL_MS = 2 * 60_000L
@@ -845,6 +880,14 @@ class GemmaLiteRtEngine(
     }
 
     /**
+     * Marks the active Conversation as stale and pre-warms a rebuilt one when memories change.
+     */
+    fun notifyMemoriesChanged() {
+        pendingConversationRecreate = true
+        scheduleBackgroundConversationWarmup()
+    }
+
+    /**
      * Pre-warms a stale or pending Conversation in the background so the system prompt and replayed
      * history are already prefilled into the KV cache before the user sends their next message.
      */
@@ -1183,7 +1226,7 @@ class GemmaLiteRtEngine(
         val sampler = SamplerConfig(
             topK = 64,
             topP = 0.95,
-            temperature = if (enableThinking) 1.0 else 0.7
+            temperature = if (enableThinking) maxOf(1.0, generationTemperature.toDouble()) else generationTemperature.toDouble()
         )
         // While locked, whoever holds the phone must not be able to ask about earlier conversations.
         val historyChars = if (locked) 0 else (activeMaxTokens * HISTORY_CONTEXT_FRACTION * 3 * historyFraction).toInt()
@@ -1221,6 +1264,8 @@ class GemmaLiteRtEngine(
             }
         }
         activeToolGroups = if (toolsUnsupported) null else toolGroups
+        val initialTokens = runCatching { conversation?.getTokenCount() ?: -1 }.getOrDefault(-1)
+        _contextUsage.value = (if (initialTokens >= 0) initialTokens else (historyChars / 4)) to activeMaxTokens
         org.fossistant.assistant.util.AppLogger.i("GemmaLiteRtEngine", "Conversation ready (tools=${if (toolsUnsupported) "none" else (listOf("core") + toolGroups).joinToString("+")}, strict=$strictToolCalls, replayed ${initialMessages.size / 2} turns)")
     }
 
@@ -1262,11 +1307,15 @@ class GemmaLiteRtEngine(
     }
 
     /** The context window to load the active model with: its starting size (8K), or the grown size. */
-    private fun wantedContextTokens(): Int = if (contextTarget > 0) contextTarget else activeModel.startContextTokens
+    private fun wantedContextTokens(): Int {
+        val cap = effectiveContextCap(activeModel.maxContextTokens, isDeviceUnder12GbRam(), maxContextTokensCap)
+        val wanted = if (contextTarget > 0) contextTarget else activeModel.startContextTokens
+        return minOf(wanted, cap)
+    }
 
     /** The next doubled window size, or null at the model's / phone's limit. */
     private fun nextContextSize(): Int? {
-        val cap = minOf(activeModel.maxContextTokens, if (isDeviceUnder12GbRam()) MAX_CONTEXT_TOKENS_SMALL_RAM else activeModel.maxContextTokens)
+        val cap = effectiveContextCap(activeModel.maxContextTokens, isDeviceUnder12GbRam(), maxContextTokensCap)
         val next = activeMaxTokens * 2
         return next.takeIf { it <= cap }
     }
@@ -1285,7 +1334,7 @@ class GemmaLiteRtEngine(
         if (ensureInitializedLocked(enableThinking, hasVision, forceCpuOnly = false, onStatus = null)) return true
         org.fossistant.assistant.util.AppLogger.w("GemmaLiteRtEngine", "Couldn't load a $next-token context; staying at $previous")
         contextTarget = previous
-        historyFractionOverride = (usedTokens / (previous * HISTORY_CONTEXT_FRACTION)).coerceAtLeast(1f)
+        historyFractionOverride = null
         ensureInitializedLocked(enableThinking, hasVision, forceCpuOnly = false, onStatus = null)
         return false
     }
@@ -1382,9 +1431,28 @@ class GemmaLiteRtEngine(
         var pendingUser: String? = null
         for (message in messages) {
             if (message.isUser) {
-                pendingUser = message.text
+                val attachmentNotes = message.attachments
+                    .mapNotNull { att ->
+                        att.extractedTextPreview?.takeIf { it.isNotBlank() }?.let {
+                            "[${att.fileName}]: ${it.take(1200)}"
+                        }
+                    }
+                    .joinToString("\n")
+                pendingUser = if (attachmentNotes.isNotBlank()) {
+                    "${message.text}\n$attachmentNotes".trim()
+                } else {
+                    message.text
+                }
             } else if (pendingUser != null && message.text.isNotBlank()) {
-                turns.add(pendingUser to message.text)
+                val toolNotes = message.toolExecutions
+                    .filter { !it.isPending && it.summary.isNotBlank() }
+                    .joinToString("; ") { "${it.toolName}: ${it.summary.take(180)}" }
+                val assistantText = if (toolNotes.isNotBlank()) {
+                    "${message.text}\n[Tools: $toolNotes]"
+                } else {
+                    message.text
+                }
+                turns.add(pendingUser to assistantText)
                 pendingUser = null
             }
         }
@@ -1415,6 +1483,18 @@ class GemmaLiteRtEngine(
         val pending = pendingConfirmation ?: return null
         pendingConfirmation = null
         return pending.takeIf { System.currentTimeMillis() - it.createdAtMs <= CONFIRMATION_TTL_MS }
+    }
+
+    /** Resolves an active [PendingConfirmation] directly from a UI button tap (Confirm / Cancel). */
+    suspend fun resolvePendingConfirmation(confirmed: Boolean): ToolExecutionResult? {
+        val pending = takePendingConfirmation() ?: return null
+        val result = if (confirmed) {
+            withContext(ioDispatcher) { toolExecutor.execute(pending.request) }
+        } else {
+            ToolExecutionResult(pending.request.toolName, true, "Cancelled ${pending.description}.")
+        }
+        recordExternalTurn(pending.description, result.summary)
+        return result
     }
 
     /**
@@ -1794,10 +1874,18 @@ class GemmaLiteRtEngine(
                     var toolCallRecovered = false
                     var engineNeedsReload = false
                     var answeredAtMs = 0L
+                    fun looksCompoundRequest(prompt: String): Boolean {
+                        val words = prompt.trim().split(Regex("\\s+")).size
+                        if (words < 5) return false
+                        return Regex("\\b(and|then|also|plus|after that|followed by)\\b", RegexOption.IGNORE_CASE)
+                            .containsMatchIn(prompt)
+                    }
+
                     // Shows the actions' own replies as the answer once every tool Gemma called has finished
                     // with one; Gemma's second pass then only finishes in the background.
                     suspend fun answerEarlyIfReady() {
                         if (turnAnswered) return
+                        if (looksCompoundRequest(historyPrompt) && synchronized(toolActivityLock) { turnToolRequests.size < 2 }) return
                         val answer = instantAnswerOrNull() ?: return
                         turnAnswered = true
                         answeredAtMs = nowMs()
@@ -1832,8 +1920,14 @@ class GemmaLiteRtEngine(
                         var firstTokenMs = 0L
                         val prefillStartMs = nowMs()
                         var decodeStartMs = prefillStartMs
+                        var lastMetricsEmitMs = 0L
                         val rawBuilder = StringBuilder()
                         val channelThoughtBuilder = StringBuilder()
+                        var cachedChannelTrace: String? = null
+                        // Incremental parser state: avoids O(N^2) full-string copies & regex passes per token
+                        var answerStartIdx = -1
+                        var cachedInlineTrace: String? = null
+                        val visibleAnswerBuilder = StringBuilder()
                         val extraContext: Map<String, Any> = mapOf("enable_thinking" to enableThinking)
                         // Arrival time and text of every streamed piece, to see how many tokens each decode step gives.
                         val pieceTimeline = ArrayList<Pair<Long, String>>()
@@ -1916,6 +2010,7 @@ class GemmaLiteRtEngine(
                                 val thoughtDelta = msgChunk.channels["thought"].orEmpty()
                                 if (thoughtDelta.isNotEmpty()) {
                                     channelThoughtBuilder.append(thoughtDelta)
+                                    cachedChannelTrace = null
                                 }
                                 val piece = msgChunk.toString()
                                 rawBuilder.append(piece)
@@ -1925,24 +2020,69 @@ class GemmaLiteRtEngine(
                                 val decodeElapsedSec = ((now - decodeStartMs).coerceAtLeast(25L)) / 1000f
                                 val tokPerSec = (tokenCount / decodeElapsedSec).coerceIn(1.0f, 180.0f)
 
-                                _currentTokPerSec.value = tokPerSec
-                                _speedStatus.value = "${"%.1f".format(tokPerSec)} tok/s • TTFT ${firstTokenMs}ms"
+                                // Throttle StateFlow metric emissions to ~4Hz instead of firing 2 StateFlows per token
+                                if (lastMetricsEmitMs == 0L || now - lastMetricsEmitMs >= 250L) {
+                                    lastMetricsEmitMs = now
+                                    _currentTokPerSec.value = tokPerSec
+                                    _speedStatus.value = "${"%.1f".format(tokPerSec)} tok/s • TTFT ${firstTokenMs}ms"
+                                }
 
-                                val parsed = splitGemmaReasoningAndAnswer(rawBuilder.toString(), enableThinking)
+                                val visibleAnswer: String
+                                val inlineTrace: String?
+                                val inlineStillThinking: Boolean
+                                if (answerStartIdx >= 0) {
+                                    if ('<' !in piece) {
+                                        visibleAnswerBuilder.append(piece)
+                                        visibleAnswer = visibleAnswerBuilder.toString().trim()
+                                    } else {
+                                        val cleaned = cleanSpecialTokens(rawBuilder.substring(answerStartIdx))
+                                        visibleAnswerBuilder.setLength(0)
+                                        visibleAnswerBuilder.append(cleaned)
+                                        visibleAnswer = cleaned
+                                    }
+                                    inlineTrace = cachedInlineTrace
+                                    inlineStillThinking = false
+                                } else {
+                                    val rawSnapshot = rawBuilder.toString()
+                                    val parsed = splitGemmaReasoningAndAnswer(rawSnapshot, enableThinking)
+                                    visibleAnswer = parsed.visibleAnswer
+                                    inlineTrace = parsed.reasoningTrace
+                                    inlineStillThinking = parsed.isStillThinking
+                                    // Lock in answerStartIdx once reasoning closes (or once plain non-thinking text starts)
+                                    val channelClose = rawSnapshot.indexOf("<channel|>")
+                                    val thinkClose = rawSnapshot.indexOf("</think>")
+                                    val detectedStart = when {
+                                        channelClose >= 0 -> channelClose + "<channel|>".length
+                                        thinkClose >= 0 -> thinkClose + "</think>".length
+                                        !parsed.isStillThinking &&
+                                            rawSnapshot.length >= 20 &&
+                                            "<|channel>thought" !in rawSnapshot &&
+                                            "<think>" !in rawSnapshot &&
+                                            "<|think|>" !in rawSnapshot -> 0
+                                        else -> -1
+                                    }
+                                    if (detectedStart >= 0 && visibleAnswer.isNotEmpty()) {
+                                        answerStartIdx = detectedStart
+                                        cachedInlineTrace = parsed.reasoningTrace
+                                        visibleAnswerBuilder.setLength(0)
+                                        visibleAnswerBuilder.append(visibleAnswer)
+                                    }
+                                }
+
                                 val combinedTrace = if (enableThinking) {
                                     if (channelThoughtBuilder.isNotEmpty()) {
-                                        channelThoughtBuilder.toString()
+                                        cachedChannelTrace ?: channelThoughtBuilder.toString().also { cachedChannelTrace = it }
                                     } else {
-                                        parsed.reasoningTrace
+                                        inlineTrace
                                     }
                                 } else {
                                     null
                                 }
-                                val stillThinking = enableThinking && (parsed.isStillThinking || (rawBuilder.isEmpty() && channelThoughtBuilder.isNotEmpty()))
+                                val stillThinking = enableThinking && (inlineStillThinking || (rawBuilder.isEmpty() && channelThoughtBuilder.isNotEmpty()))
 
                                 emit(
                                     GemmaStreamUpdate(
-                                        accumulatedText = if (stillThinking && parsed.visibleAnswer.isEmpty()) "Thinking..." else parsed.visibleAnswer,
+                                        accumulatedText = if (stillThinking && visibleAnswer.isEmpty()) "Thinking..." else visibleAnswer,
                                         deltaText = piece,
                                         toolExecutions = toolActivitySnapshot(),
                                         decodeSpeedTokPerSec = tokPerSec,
@@ -1995,6 +2135,9 @@ class GemmaLiteRtEngine(
                                 consecutiveStalls = 0
                                 recordTurn(historyPrompt, finalCleanText)
                                 val contextTokens = runCatching { activeConv.getTokenCount() }.getOrDefault(-1)
+                                if (contextTokens >= 0) {
+                                    _contextUsage.value = contextTokens to activeMaxTokens
+                                }
                                 org.fossistant.assistant.util.AppLogger.i(
                                     "GemmaLiteRtEngine",
                                     "Generation finished: ${finalCleanText.length} chars, TTFT ${firstTokenMs}ms, ~${"%.1f".format(finalTokPerSec)} tok/s, context $contextTokens/$activeMaxTokens tokens"
@@ -2069,6 +2212,7 @@ class GemmaLiteRtEngine(
                                     val resultText = results.joinToString("\n") { (call, result) -> "(Result of ${call.name}: ${result.take(1500)})" }
                                     contentsList[contentsList.lastIndex] =
                                         Content.Text("$augmentedPrompt\n\n$resultText\n(Answer the user with this result.)")
+                                    retryKeepsHistory = true
                                     retryNow = true
                                 } else {
                                     val answer = instantAnswerOrNull()
@@ -2104,6 +2248,7 @@ class GemmaLiteRtEngine(
                                 // Failed before producing anything (e.g. context overflow or a stale conversation
                                 // after a cancel): retry once on a fresh Conversation.
                                 org.fossistant.assistant.util.AppLogger.w("GemmaLiteRtEngine", "$lastEngineError - retrying on a fresh conversation")
+                                retryKeepsHistory = true
                                 retryNow = true
                             } else {
                                 _speedStatus.value = "Stream Error"
@@ -2528,6 +2673,17 @@ class GemmaLiteRtEngine(
         }
     }
 
+    suspend fun compressConversationContext(): Boolean = withContext(ioDispatcher) {
+        if (isGeneratingActive) return@withContext false
+        engineMutex.withLock {
+            val activeEngine = engine ?: return@withLock false
+            if (isGeneratingActive) return@withLock false
+            recreateConversationLocked(activeEngine, activeConversationThinkingMode, historyFraction = 0.35f)
+            pendingConversationRecreate = false
+            true
+        }
+    }
+
     /**
      * Frees native LiteRT-LM KV-cache and Engine buffers when the app is deep in the background,
      * ensuring Conversation is never closed while an inference session is active.
@@ -2552,6 +2708,7 @@ class GemmaLiteRtEngine(
             activeEngineHasAudio = false
             _isLoadingMemory.value = false
             _memoryStatus.value = "Standby (${activeModel.ramBadge})"
+            _contextUsage.value = 0 to wantedContextTokens()
         }
     }
 

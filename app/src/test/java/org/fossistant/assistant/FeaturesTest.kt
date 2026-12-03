@@ -1,5 +1,6 @@
 package org.fossistant.assistant
 
+import org.fossistant.assistant.engine.FastMultilingualTtsEngine
 import org.fossistant.assistant.features.DeepResearch
 import org.fossistant.assistant.features.InterpreterSession
 import org.fossistant.assistant.features.PdfExporter
@@ -8,6 +9,7 @@ import org.fossistant.assistant.features.ProjectFile
 import org.fossistant.assistant.features.ProjectFiles
 import org.fossistant.assistant.features.ScheduledTask
 import org.fossistant.assistant.features.Skill
+import org.fossistant.assistant.features.StreamingTtsDispatcher
 import org.fossistant.assistant.features.TaskRepeat
 import org.fossistant.assistant.features.TaskScheduler
 import org.fossistant.assistant.model.SupportedLanguage
@@ -135,5 +137,64 @@ class FeaturesTest {
         assertNotNull(AssistantViewModel.DEEP_RESEARCH_PREFIX.find("Research: best e-bikes 2026"))
         assertNotNull(AssistantViewModel.DEEP_RESEARCH_PREFIX.find("deep research - fusion power"))
         assertNull(AssistantViewModel.DEEP_RESEARCH_PREFIX.find("research shows coffee is fine"))
+    }
+
+    @Test
+    fun `pdf fallback extracts uncompressed and flate-compressed text streams`() {
+        val rawPdf = "%PDF-1.4\n1 0 obj << >> stream\nBT /F1 12 Tf 72 720 Td (Hello \\(Android\\) PDF) Tj ET\nendstream endobj\n".toByteArray(Charsets.ISO_8859_1)
+        assertEquals("Hello (Android) PDF", ProjectFiles.extractPdfTextFallback(rawPdf))
+
+        val compressedContent = "BT /F1 12 Tf 72 700 Td (Flate compressed text) Tj ET".toByteArray(Charsets.ISO_8859_1)
+        val baos = java.io.ByteArrayOutputStream()
+        java.util.zip.DeflaterOutputStream(baos).use { it.write(compressedContent) }
+        val flatePdf = ("%PDF-1.4\n2 0 obj << /Filter /FlateDecode >> stream\n".toByteArray(Charsets.ISO_8859_1) +
+            baos.toByteArray() +
+            "\nendstream endobj\n".toByteArray(Charsets.ISO_8859_1))
+        assertEquals("Flate compressed text", ProjectFiles.extractPdfTextFallback(flatePdf))
+    }
+
+    @Test
+    fun `streaming tts dispatcher starts speaking before full completion`() {
+        var firstSpeechCalls = 0
+        val dispatcher = StreamingTtsDispatcher(
+            tts = FastMultilingualTtsEngine(context = null),
+            onFirstSpeech = { firstSpeechCalls++ }
+        )
+        assertFalse(dispatcher.didSpeak)
+
+        dispatcher.onStreamingText("First sentence is ready. Second sentence still", isFinal = false)
+        assertTrue(dispatcher.didSpeak)
+        assertEquals(1, firstSpeechCalls)
+
+        dispatcher.finish("First sentence is ready. Second sentence still streams to the end.")
+        assertTrue(dispatcher.didSpeak)
+        assertEquals(1, firstSpeechCalls)
+    }
+
+    @Test
+    fun `project search preserves reading order and falls back cleanly on short queries`() {
+        val project = Project(
+            name = "Manual",
+            files = listOf(
+                ProjectFile(
+                    name = "guide.txt",
+                    chunks = listOf(
+                        "Step 1: Unbox the inverter cleanly.",
+                        "Step 2: Connect the lithium battery terminals carefully.",
+                        "Step 3: Calibrate firmware diagnostics via USB."
+                    )
+                )
+            )
+        )
+        val hits = ProjectFiles.search(project, "battery calibrate", maxChars = 500)
+        assertEquals(2, hits.size)
+        assertTrue(hits[0].second.contains("Step 2"))
+        assertTrue(hits[1].second.contains("Step 3"))
+
+        assertEquals(
+            "abc123",
+            org.fossistant.assistant.features.ProjectShortcutsPublisher.projectIdFromShortcut("project_abc123")
+        )
+        assertNull(org.fossistant.assistant.features.ProjectShortcutsPublisher.projectIdFromShortcut("other"))
     }
 }

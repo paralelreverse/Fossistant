@@ -71,8 +71,8 @@ android {
         buildConfigField("String", "CRASH_REPORT_EMAIL", "\"$crashEmail\"")
 
         ndk {
-            // Restrict to arm64-v8a (and x86_64 for emulator) for SIMD/DOTPROD/I8MM QAT & MTP efficiency
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            // Package arm64-v8a only so x86_64 devices don't select an incomplete ABI missing whisper/sd libs
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
@@ -102,10 +102,8 @@ android {
     buildTypes {
         release {
             signingConfig = signingConfigs.findByName("release")
-            // Not shrunk yet: tool calling uses Kotlin reflection and the native libraries call back into
-            // Kotlin; R8 needs tested keep rules for both before it can be switched on.
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

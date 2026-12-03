@@ -61,6 +61,7 @@ class ImageGenEngine(private val context: Context) {
     private val generateLock = Mutex()
     @Volatile
     private var handle = 0L
+    private var loadedChoice: ImageGenModelChoice? = null
     private var loadedWithTinyVae: Boolean? = null
     private var loadedUseGpu: Boolean? = null
     private var idleFreeJob: Job? = null
@@ -78,15 +79,18 @@ class ImageGenEngine(private val context: Context) {
 
     init {
         // Files from models the app no longer offers (the first SD 1.5 Q4_0 and its LCM-LoRA) free their space.
-        val wanted = ImageGenFiles.all.flatMap { listOf(it.fileName, it.fileName + ".part") }.toSet()
+        val wanted = ImageGenFiles.all.flatMap { listOf(it.fileName, it.fileName + ".part", it.fileName + ".etag") }.toSet()
         scope.launch { modelDir.listFiles()?.filter { it.name !in wanted }?.forEach { it.delete() } }
     }
 
     fun isReady(choice: ImageGenModelChoice): Boolean = choice.files.all { fileFor(it).length() == it.sizeBytes }
 
-    /** Bytes still to download for [choice] (files shared with another model count once they're on the phone). */
+    /** Bytes still to download for [choice] (files shared with another model or partial downloads count). */
     fun missingBytes(choice: ImageGenModelChoice): Long =
-        choice.files.filter { fileFor(it).length() != it.sizeBytes }.sumOf { it.sizeBytes }
+        choice.files.filter { fileFor(it).length() != it.sizeBytes }.sumOf {
+            val partLen = File(modelDir, it.fileName + ".part").length().coerceAtMost(it.sizeBytes)
+            (it.sizeBytes - partLen).coerceAtLeast(0L)
+        }
 
     /** Starts (or resumes) downloading every file [choice] needs; progress is published on [downloads]. */
     fun startDownload(choice: ImageGenModelChoice) {
@@ -97,6 +101,20 @@ class ImageGenEngine(private val context: Context) {
             var done = 0L
             _downloads.update { it + (choice to DownloadProgress(0L, total)) }
             val result = runCatching {
+                if (org.fossistant.assistant.FossistantApp.downloadOverWifiOnly &&
+                    !ModelDownloadManager.isOnUnmeteredNetwork(context)
+                ) {
+                    _downloads.update { it + (choice to DownloadProgress(0L, total, "Waiting for Wi-Fi…")) }
+                    ModelDownloadManager.awaitUnmeteredNetwork(context)
+                    _downloads.update { it + (choice to DownloadProgress(0L, total)) }
+                }
+                val needed = missingBytes(choice) + 300L * 1024 * 1024
+                val free = runCatching { android.os.StatFs(modelDir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
+                if (free < needed) {
+                    throw IllegalStateException(
+                        "Not enough free space: ${ModelDownloadManager.formatBytes(needed)} needed, ${ModelDownloadManager.formatBytes(free)} free."
+                    )
+                }
                 for (file in missing) {
                     downloadFile(file) { bytes -> _downloads.update { it + (choice to DownloadProgress(done + bytes, total)) } }
                     done += file.sizeBytes
@@ -128,7 +146,7 @@ class ImageGenEngine(private val context: Context) {
         onStep: StepListener? = null
     ): File = generateLock.withLock {
         idleFreeJob?.cancel()
-        withContext(Dispatchers.Default) {
+        withContext(Dispatchers.IO) {
             require(isReady(choice)) { "${choice.displayName} isn't downloaded yet" }
             ensureLoaded(choice)
             val (width, height) = initImage?.let { sizeFor(it.width, it.height) } ?: (512 to 512)
@@ -158,9 +176,7 @@ class ImageGenEngine(private val context: Context) {
             val bitmap = fromRgb(rgb, width, height)
             val out = File(outputDir, "image_${System.currentTimeMillis()}.png")
             try {
-                withContext(Dispatchers.IO) {
-                    FileOutputStream(out).use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
-                }
+                FileOutputStream(out).use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
             } finally {
                 bitmap.recycle()
             }
@@ -181,18 +197,23 @@ class ImageGenEngine(private val context: Context) {
         val wantTiny = choice.tinyVaeFile != null
         val wantGpu = org.fossistant.assistant.FossistantApp.primaryHardwareBackend !=
             org.fossistant.assistant.model.HardwareInferenceBackend.CPU
-        if (handle != 0L && loadedWithTinyVae == wantTiny && loadedUseGpu == wantGpu) return
+        if (handle != 0L && loadedChoice == choice && loadedWithTinyVae == wantTiny && loadedUseGpu == wantGpu) return
         freeHandle()
         loadLibrary()
         val model = fileFor(choice.files.first()).absolutePath
         val taesd = choice.tinyVaeFile?.let { File(modelDir, it).absolutePath }
-        // Performance + mid cores on 8-core mobile chips for faster CPU GEMM.
-        val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(4, 6)
+        // Performance + mid cores on 8-core mobile chips for faster CPU GEMM; respect limitCompute.
+        val threads = if (org.fossistant.assistant.FossistantApp.limitCompute) {
+            2
+        } else {
+            (Runtime.getRuntime().availableProcessors() - 2).coerceIn(4, 6)
+        }
         handle = nativeLoad(model, taesd, threads, wantGpu)
         if (handle == 0L) {
             throw IllegalStateException("Couldn't load ${choice.displayName}: " + nativeRecentLog().lines().lastOrNull { it.isNotBlank() }.orEmpty())
         }
         isUsingGpu = runCatching { nativeIsUsingGpu(handle) }.getOrDefault(false)
+        loadedChoice = choice
         loadedWithTinyVae = wantTiny
         loadedUseGpu = wantGpu
     }
@@ -201,6 +222,7 @@ class ImageGenEngine(private val context: Context) {
         if (handle != 0L) nativeFree(handle)
         handle = 0L
         isUsingGpu = false
+        loadedChoice = null
         loadedWithTinyVae = null
         loadedUseGpu = null
     }

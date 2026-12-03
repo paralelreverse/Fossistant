@@ -25,16 +25,22 @@ object ResumableFileDownloader {
     ): File {
         target.parentFile?.mkdirs()
         val part = File(target.parentFile, "${target.name}.part")
+        val etagFile = File(target.parentFile, "${target.name}.etag")
         if (expectedSizeBytes > 0 && part.length() > expectedSizeBytes) {
             part.delete()
+            etagFile.delete()
         }
         if (expectedSizeBytes > 0 && part.length() == expectedSizeBytes) {
             onProgress(expectedSizeBytes, 0L)
             return part
         }
 
+        val savedEtag = etagFile.takeIf { it.exists() }?.runCatching { readText().trim() }?.getOrNull()
         val request = Request.Builder().url(url).apply {
-            if (part.length() > 0) header("Range", "bytes=${part.length()}-")
+            if (part.length() > 0) {
+                header("Range", "bytes=${part.length()}-")
+                if (!savedEtag.isNullOrBlank()) header("If-Range", savedEtag)
+            }
         }.build()
 
         http.newCall(request).execute().use { response ->
@@ -42,10 +48,22 @@ object ResumableFileDownloader {
                 onProgress(expectedSizeBytes, 0L)
                 return part
             }
+            if (response.code == 416) {
+                part.delete()
+                etagFile.delete()
+                throw IllegalStateException("Range mismatch (HTTP 416) while downloading $label; reset partial file, please retry.")
+            }
             if (!response.isSuccessful) {
                 throw IllegalStateException("HTTP ${response.code} while downloading $label")
             }
             val append = response.code == 206
+            if (!append) {
+                etagFile.delete()
+            }
+            val responseEtag = response.header("ETag") ?: response.header("Last-Modified")
+            if (!responseEtag.isNullOrBlank()) {
+                runCatching { etagFile.writeText(responseEtag) }
+            }
             var written = if (append) part.length() else 0L
             val body = response.body ?: throw IllegalStateException("Empty response for $label")
             var windowStart = System.nanoTime()

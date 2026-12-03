@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="quick_voice"
+        android:enabled="true"
+        android:icon="@drawable/ic_widget_mic"
+        android:shortcutShortLabel="@string/shortcut_voice_short"
+        android:shortcutLongLabel="@string/shortcut_voice_long">
+        <intent
+            android:action="org.fossistant.assistant.ACTION_QUICK_VOICE"
+            android:targetPackage="org.fossistant.assistant"
+            android:targetClass="org.fossistant.assistant.ui.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="new_temp_chat"
+        android:enabled="true"
+        android:icon="@drawable/ic_widget_chat"
+        android:shortcutShortLabel="@string/shortcut_temp_short"
+        android:shortcutLongLabel="@string/shortcut_temp_long">
+        <intent
+            android:action="org.fossistant.assistant.ACTION_TEMP_CHAT"
+            android:targetPackage="org.fossistant.assistant"
+            android:targetClass="org.fossistant.assistant.ui.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="camera_vision"
+        android:enabled="true"
+        android:icon="@drawable/ic_widget_camera"
+        android:shortcutShortLabel="@string/shortcut_camera_short"
+        android:shortcutLongLabel="@string/shortcut_camera_long">
+        <intent
+            android:action="org.fossistant.assistant.ACTION_CAMERA_VISION"
+            android:targetPackage="org.fossistant.assistant"
+            android:targetClass="org.fossistant.assistant.ui.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="record_memo"
+        android:enabled="true"
+        android:icon="@drawable/ic_widget_record"
+        android:shortcutShortLabel="@string/shortcut_record_short"
+        android:shortcutLongLabel="@string/shortcut_record_long">
+        <intent
+            android:action="org.fossistant.assistant.ACTION_RECORD_MEMO"
+            android:targetPackage="org.fossistant.assistant"
+            android:targetClass="org.fossistant.assistant.ui.MainActivity" />
+    </shortcut>
+    <share-target android:targetClass="org.fossistant.assistant.ui.share.ShareToAssistantActivity">
+        <data android:mimeType="text/plain" />
+        <data android:mimeType="image/*" />
+        <data android:mimeType="audio/*" />
+        <data android:mimeType="application/pdf" />
+        <category android:name="org.fossistant.assistant.SHARE_INTO_PROJECT" />
+    </share-target>
+</shortcuts>

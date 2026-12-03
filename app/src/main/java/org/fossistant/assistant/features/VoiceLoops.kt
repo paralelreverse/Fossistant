@@ -27,6 +27,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.fossistant.assistant.FossistantApp
 import org.fossistant.assistant.R
+import org.fossistant.assistant.engine.FastMultilingualTtsEngine
 import org.fossistant.assistant.model.MediaAttachment
 import org.fossistant.assistant.model.MediaModality
 import org.fossistant.assistant.model.SupportedLanguage
@@ -149,12 +150,23 @@ class LiveScreenShareService : Service() {
             shutdown()
             return START_NOT_STICKY
         }
-        startInForeground()
+        if (!startInForeground()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            shutdown()
+            return START_NOT_STICKY
+        }
         if (job?.isActive != true) job = scope.launch { loop() }
         return START_NOT_STICKY
     }
 
-    private fun startInForeground() {
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        shutdown()
+    }
+
+    private fun startInForeground(): Boolean {
         val manager = getSystemService(NotificationManager::class.java)
         manager?.createNotificationChannel(NotificationChannel(CHANNEL, "Screen sharing", NotificationManager.IMPORTANCE_LOW))
         val stop = PendingIntent.getService(
@@ -167,10 +179,15 @@ class LiveScreenShareService : Service() {
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())
             .build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -190,9 +207,10 @@ class LiveScreenShareService : Service() {
             val screenshot = accessibility.captureScreenshotJpeg()
             val attachments = screenshot?.let { bytes ->
                 val file = withContext(Dispatchers.IO) {
-                    val saved = File(cacheDir, "screen_share_${System.currentTimeMillis()}.jpg").apply { writeBytes(bytes) }
+                    val shotDir = File(cacheDir, "screenshots").apply { mkdirs() }
+                    val saved = File(shotDir, "screen_share_${System.currentTimeMillis()}.jpg").apply { writeBytes(bytes) }
                     runCatching {
-                        cacheDir.listFiles { f -> f.name.startsWith("screen_share_") && f != saved }?.forEach { it.delete() }
+                        shotDir.listFiles { f -> f.name.startsWith("screen_share_") && f != saved }?.forEach { it.delete() }
                     }
                     saved
                 }
@@ -207,20 +225,20 @@ class LiveScreenShareService : Service() {
                     )
                 )
             }.orEmpty()
-            var answer = ""
-            var spoken = false
-            fun speak() {
-                spoken = true
-                accessibility.updateBlobState(BlobActivityState.AI_TALKING)
-                app.ttsEngine.speakFast(answer, flushQueue = true)
-            }
+            var lastVisibleText = ""
+            val streamer = StreamingTtsDispatcher(
+                tts = app.ttsEngine,
+                languageTag = FossistantApp.screenShareLanguage.takeIf { !it.isAuto }?.code,
+                onFirstSpeech = { accessibility.updateBlobState(BlobActivityState.AI_TALKING) }
+            )
             app.gemmaEngine.processUserTurn(question, attachments).collect { message ->
-                if (!message.isReasoningPhase) answer = message.text
-                // Final answer (an action's own reply comes before Gemma's hidden second pass ends): speak it now.
-                if (!spoken && !message.isStreaming && answer.isNotBlank()) speak()
+                if (!message.isReasoningPhase) {
+                    lastVisibleText = message.text
+                    streamer.onStreamingText(lastVisibleText, isFinal = !message.isStreaming)
+                }
             }
-            if (!spoken && answer.isNotBlank()) speak()
-            if (spoken) awaitSpeechDone()
+            streamer.finish(lastVisibleText)
+            if (streamer.didSpeak) awaitSpeechDone()
         }
     }
 
@@ -240,8 +258,14 @@ class LiveScreenShareService : Service() {
     }
 
     override fun onDestroy() {
+        job?.cancel()
         scope.coroutineContext[Job]?.cancel()
-        FossistantApp.instance?.gemmaEngine?.isVoiceMode = false
+        FossistantApp.instance?.let {
+            it.sttEngine.stopListening()
+            it.ttsEngine.stop()
+            it.gemmaEngine.isVoiceMode = false
+        }
+        FossistantAgentAccessibilityService.hideFloatingBlob()
         _active.value = false
         super.onDestroy()
     }
@@ -255,7 +279,12 @@ class LiveScreenShareService : Service() {
         val active: StateFlow<Boolean> = _active.asStateFlow()
 
         fun start(context: Context) {
-            context.startForegroundService(Intent(context, LiveScreenShareService::class.java))
+            if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                return
+            }
+            runCatching {
+                context.startForegroundService(Intent(context, LiveScreenShareService::class.java))
+            }
         }
 
         fun stop(context: Context) {
@@ -263,5 +292,75 @@ class LiveScreenShareService : Service() {
                 context.startService(Intent(context, LiveScreenShareService::class.java).setAction(ACTION_STOP))
             }
         }
+    }
+}
+
+/**
+ * Feeds streamed LLM output to [FastMultilingualTtsEngine] sentence-by-sentence (with an early
+ * first-clause flush) so live voice loops start speaking well before generation finishes.
+ */
+internal class StreamingTtsDispatcher(
+    private val tts: FastMultilingualTtsEngine,
+    private val languageTag: String? = null,
+    private val onFirstSpeech: () -> Unit = {}
+) {
+    private var spokenCharCount = 0
+    private var spokenText = ""
+    private var isFirstChunk = true
+
+    val didSpeak: Boolean get() = !isFirstChunk
+
+    fun onStreamingText(fullText: String, isFinal: Boolean) {
+        if (spokenText.isNotEmpty() && !fullText.startsWith(spokenText)) {
+            spokenCharCount = fullText.commonPrefixWith(spokenText).length
+        }
+        if (fullText.length > spokenCharCount) {
+            var unhandled = fullText.substring(spokenCharCount)
+            var match = SENTENCE_SPLIT_REGEX.find(unhandled)
+            while (match != null) {
+                val endIdx = match.range.last + 1
+                val clause = unhandled.substring(0, match.range.first + 1).trim()
+                speakClause(clause)
+                spokenCharCount += endIdx
+                spokenText = fullText.substring(0, spokenCharCount)
+                unhandled = fullText.substring(spokenCharCount)
+                match = SENTENCE_SPLIT_REGEX.find(unhandled)
+            }
+            if (isFirstChunk && unhandled.length >= FIRST_CLAUSE_MIN_CHARS) {
+                val clauseMatch = FIRST_CLAUSE_SPLIT_REGEX.find(unhandled)
+                if (clauseMatch != null && clauseMatch.range.first >= FIRST_CLAUSE_MIN_BREAK_INDEX) {
+                    val endIdx = clauseMatch.range.last + 1
+                    val clause = unhandled.substring(0, clauseMatch.range.first + 1).trim()
+                    speakClause(clause)
+                    spokenCharCount += endIdx
+                    spokenText = fullText.substring(0, spokenCharCount)
+                }
+            }
+        }
+        if (isFinal && fullText.length > spokenCharCount) {
+            val remaining = fullText.substring(spokenCharCount).trim()
+            speakClause(remaining)
+            spokenCharCount = fullText.length
+            spokenText = fullText
+        }
+    }
+
+    fun finish(fullText: String) {
+        if (fullText.isBlank()) return
+        onStreamingText(fullText, isFinal = true)
+    }
+
+    private fun speakClause(clause: String) {
+        if (clause.isEmpty()) return
+        if (isFirstChunk) onFirstSpeech()
+        tts.speakFast(clause, flushQueue = isFirstChunk, languageTag = languageTag)
+        isFirstChunk = false
+    }
+
+    companion object {
+        internal val SENTENCE_SPLIT_REGEX = Regex("(?<=[.!?\\n])\\s+")
+        internal val FIRST_CLAUSE_SPLIT_REGEX = Regex("(?<=[,;:—–])\\s+")
+        private const val FIRST_CLAUSE_MIN_CHARS = 36
+        private const val FIRST_CLAUSE_MIN_BREAK_INDEX = 12
     }
 }

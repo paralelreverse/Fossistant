@@ -243,3 +243,28 @@ data class Recording(
     val summary: String = "",
     val status: String = ""
 )
+
+/** An offline note or checklist saved on the device. */
+@Serializable
+data class LocalNote(
+    val id: String = newId(),
+    val title: String,
+    val content: String = "",
+    val pinned: Boolean = false,
+    val updatedMs: Long = System.currentTimeMillis()
+)
+
+private val CHECKLIST_LINE_REGEX = Regex("^(\\s*(?:[-*•]\\s+)?\\[)([ xX])(\\]\\s*.*)$")
+
+/** Returns true if [line] is a Markdown task checkbox (`- [ ] ...` or `- [x] ...`). */
+internal fun isChecklistLine(line: String): Boolean = CHECKLIST_LINE_REGEX.matches(line)
+
+/** Toggles `- [ ]` <-> `- [x]` on line [lineIndex] of [content]. */
+internal fun toggleNoteChecklistLine(content: String, lineIndex: Int): String {
+    val lines = content.replace("\r\n", "\n").split('\n').toMutableList()
+    if (lineIndex !in lines.indices) return content
+    val match = CHECKLIST_LINE_REGEX.matchEntire(lines[lineIndex]) ?: return content
+    val nextMark = if (match.groupValues[2].equals("x", ignoreCase = true)) " " else "x"
+    lines[lineIndex] = "${match.groupValues[1]}$nextMark${match.groupValues[3]}"
+    return lines.joinToString("\n")
+}

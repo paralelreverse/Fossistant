@@ -189,6 +189,16 @@ class AppShortcutsAndAssistantApiBridge(private val context: Context?) {
             return oldStartMs + shiftMinutes * 60_000L
         }
 
+        internal fun parseEventStartMs(timeDescription: String?, nowMs: Long = System.currentTimeMillis()): Long {
+            if (timeDescription.isNullOrBlank()) return nowMs + 3_600_000L
+            return parseRescheduleTargetMs(
+                oldStartMs = nowMs + 3_600_000L,
+                newTimeDescription = timeDescription,
+                shiftMinutes = 60,
+                nowMs = nowMs
+            )
+        }
+
         private val appSearchExecutor = Executors.newSingleThreadExecutor { r ->
             Thread(r, "Fossistant-AppSearch").apply { isDaemon = true }
         }
@@ -252,6 +262,16 @@ class AppShortcutsAndAssistantApiBridge(private val context: Context?) {
         scheduledFamilyBells.add(
             FamilyBellAnnouncement(formattedTime, "Media Alarm Routine: auto-play '$mediaQuery'")
         )
+        org.fossistant.assistant.FossistantApp.instance?.features?.let { features ->
+            runCatching {
+                features.scheduleFromTool(
+                    instruction = "Family Bell: Media Alarm '$mediaQuery'",
+                    time = formattedTime,
+                    repeat = "daily",
+                    speakResult = true
+                )
+            }
+        }
         if (context == null) {
             return "Set media alarm for $formattedTime playing '$mediaQuery'"
         }
@@ -483,39 +503,53 @@ class AppShortcutsAndAssistantApiBridge(private val context: Context?) {
         if (context == null) {
             return BridgeResult(true, "Rescheduled calendar event '$eventTitleQuery' to $newTimeDescription")
         }
+        if (androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.WRITE_CALENDAR) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            return BridgeResult(false, "Calendar write permission isn't granted. Allow Calendar access in Settings or Setup.")
+        }
         return try {
             val projection = arrayOf(
                 CalendarContract.Events._ID,
                 CalendarContract.Events.TITLE,
                 CalendarContract.Events.DTSTART,
-                CalendarContract.Events.DTEND
+                CalendarContract.Events.DTEND,
+                CalendarContract.Events.RRULE,
+                CalendarContract.Events.DURATION
             )
-            val selection = "${CalendarContract.Events.TITLE} LIKE ?"
-            val args = arrayOf("%$eventTitleQuery%")
+            val nowMs = System.currentTimeMillis()
+            val selection = "${CalendarContract.Events.TITLE} LIKE ? AND ${CalendarContract.Events.DTSTART} >= ?"
+            val args = arrayOf("%$eventTitleQuery%", (nowMs - 86_400_000L).toString())
             context.contentResolver.query(
                 CalendarContract.Events.CONTENT_URI,
                 projection,
                 selection,
                 args,
-                "${CalendarContract.Events.DTSTART} DESC"
+                "${CalendarContract.Events.DTSTART} ASC"
             )?.use { cursor ->
                 if (cursor.moveToFirst()) {
                     val eventId = cursor.getLong(0)
                     val matchedTitle = cursor.getString(1) ?: eventTitleQuery
                     val oldStart = cursor.getLong(2)
                     val oldEnd = cursor.getLong(3).takeIf { it > oldStart } ?: (oldStart + 3_600_000L)
+                    val isRecurring = !cursor.getString(4).isNullOrBlank()
+                    val durationIso = cursor.getString(5)
                     val durationMs = (oldEnd - oldStart).coerceAtLeast(15 * 60_000L)
                     val newStart = parseRescheduleTargetMs(oldStart, newTimeDescription, shiftMinutes)
                     val values = ContentValues().apply {
                         put(CalendarContract.Events.DTSTART, newStart)
-                        put(CalendarContract.Events.DTEND, newStart + durationMs)
+                        if (!isRecurring) {
+                            put(CalendarContract.Events.DTEND, newStart + durationMs)
+                        } else if (durationIso.isNullOrBlank()) {
+                            put(CalendarContract.Events.DURATION, "PT1H")
+                        }
                     }
                     val updateUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
                     context.contentResolver.update(updateUri, values, null, null)
                     return BridgeResult(true, "Rescheduled \"$matchedTitle\" to $newTimeDescription.")
                 }
             }
-            BridgeResult(false, "No calendar event matching \"$eventTitleQuery\" was found.")
+            BridgeResult(false, "No upcoming calendar event matching \"$eventTitleQuery\" was found.")
         } catch (e: Exception) {
             BridgeResult(false, "Couldn't reschedule \"$eventTitleQuery\": ${e.message}")
         }
@@ -553,7 +587,8 @@ class AppShortcutsAndAssistantApiBridge(private val context: Context?) {
                         features.scheduleFromTool(
                             instruction = "Family Bell: $cleanMsg",
                             time = cleanTime,
-                            repeat = "daily"
+                            repeat = "daily",
+                            speakResult = true
                         )
                     }.getOrNull()
                 }
@@ -562,6 +597,25 @@ class AppShortcutsAndAssistantApiBridge(private val context: Context?) {
                 } else {
                     "Scheduled Family Bell at $cleanTime: \"$cleanMsg\""
                 }
+            }
+            "clear", "delete", "remove" -> {
+                val filter = announcement.trim().lowercase()
+                if (filter.isEmpty()) {
+                    scheduledFamilyBells.clear()
+                } else {
+                    scheduledFamilyBells.removeIf { it.message.lowercase().contains(filter) }
+                }
+                org.fossistant.assistant.FossistantApp.instance?.features?.let { features ->
+                    val matching = features.tasks.items.value.filter { task ->
+                        task.instruction.startsWith("Family Bell:") &&
+                            (filter.isEmpty() || task.instruction.lowercase().contains(filter))
+                    }
+                    matching.forEach { task ->
+                        features.tasks.delete(task.id)
+                        context?.let { org.fossistant.assistant.features.TaskScheduler.cancel(it, task.id) }
+                    }
+                }
+                if (filter.isEmpty()) "Cleared scheduled Family Bells." else "Removed matching Family Bell(s)."
             }
             else -> {
                 val persistedBells = org.fossistant.assistant.FossistantApp.instance?.features?.tasks?.items?.value

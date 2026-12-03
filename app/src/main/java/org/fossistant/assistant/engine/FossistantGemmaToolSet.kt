@@ -233,7 +233,12 @@ class FossistantGemmaToolSet(
         @ToolParam(description = "When, e.g. 'tomorrow 3pm', or empty") time: String,
         @ToolParam(description = REPLY_HELP) reply: String
     ): String = run("create_calendar_event", listOf(title, time).filter { it.isNotBlank() }.joinToString(", "), reply) {
-        executor.execute(ToolCallRequest("create_calendar_event", mapOf("title" to listOf(title, time).filter { it.isNotBlank() }.joinToString(" "))))
+        executor.execute(
+            ToolCallRequest(
+                "create_calendar_event",
+                mapOf("title" to title.ifBlank { "Event" }, "time" to time)
+            )
+        )
     }
 
     @Tool(description = "Move a calendar event to a new time.")
@@ -264,13 +269,29 @@ class FossistantGemmaToolSet(
         executor.execute(ToolCallRequest("get_daily_briefing", emptyMap()))
     }
 
-    @Tool(description = "Save a note.")
+    @Tool(description = "Save an offline note or list.")
     fun createNote(
         @ToolParam(description = "Title") title: String,
-        @ToolParam(description = "Text") content: String,
+        @ToolParam(description = "Text or '- [ ] item' checklist lines") content: String,
         @ToolParam(description = REPLY_HELP) reply: String
     ): String = run("create_note", title.ifBlank { content.take(40) }, reply) {
         executor.execute(ToolCallRequest("create_note", mapOf("title" to title.ifBlank { "Quick Note" }, "content" to content)))
+    }
+
+    @Tool(description = "Add items or lines to an existing offline note or list.")
+    fun appendNote(
+        @ToolParam(description = "Note title") title: String,
+        @ToolParam(description = "Line or item to add") content: String,
+        @ToolParam(description = REPLY_HELP) reply: String
+    ): String = run("append_note", title.ifBlank { content.take(40) }, reply) {
+        executor.execute(ToolCallRequest("append_note", mapOf("title" to title.ifBlank { "Quick Note" }, "content" to content)))
+    }
+
+    @Tool(description = "Read or search saved offline notes and lists.")
+    fun readNotes(
+        @ToolParam(description = "Search words or empty for recent notes") query: String
+    ): String = run("read_notes", query.ifBlank { "recent" }) {
+        executor.execute(ToolCallRequest("read_notes", mapOf("query" to query)))
     }
 
     @Tool(description = "Call someone (the user confirms first).")
@@ -301,6 +322,8 @@ class FossistantGemmaToolSet(
     ): String = run("remember_user_fact", fact, reply) {
         if (isDeviceLocked()) {
             ToolExecutionResult("remember_user_fact", false, org.fossistant.assistant.util.DeviceLock.LOCKED_MESSAGE)
+        } else if (!memoryManager.isMemoryEnabled) {
+            ToolExecutionResult("remember_user_fact", false, "AI Memory is disabled in Settings, so nothing was saved.")
         } else if (isTemporaryChat()) {
             ToolExecutionResult("remember_user_fact", false, "This is a temporary chat, so nothing is saved to memory.")
         } else {
@@ -382,6 +405,10 @@ class FossistantGemmaToolSet(
                     sender.ifBlank { "Notification" }
                 )
             }
+            "dismiss_notification", "dismiss_notifications" ->
+                ToolCallRequest("dismiss_notification", mapOf("query" to details.trim()))
+            "mark_notification_read", "mark_notifications_read" ->
+                ToolCallRequest("mark_notification_read", mapOf("query" to details.trim()))
             "transactional_action", "payment", "reservation", "social_post" -> {
                 val type = when {
                     name != "transactional_action" -> name

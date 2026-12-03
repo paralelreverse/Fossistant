@@ -28,7 +28,7 @@ import org.fossistant.assistant.tools.DeviceAndWebToolExecutor
  */
 class FossistantApp : Application() {
 
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     /** Emits whenever the user barges in on the assistant in duplex voice mode. */
     val userInterruptions = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 4)
@@ -134,6 +134,8 @@ class FossistantApp : Application() {
             activeModel = primaryModelChoice
             hardwareBackend = primaryHardwareBackend
             limitCompute = Companion.limitCompute
+            generationTemperature = Companion.generationTemperature
+            maxContextTokensCap = Companion.maxContextTokensCap
             allowSpeculativeDecoding = Companion.useMtp
             strictToolCalls = Companion.strictToolCalls
             nativeVoiceInput = Companion.gemmaVoiceInput
@@ -264,6 +266,7 @@ class FossistantApp : Application() {
             if (imageGenLazy.isInitialized()) imageGenEngine.release()
             return
         }
+        if (!Companion.memorySmartEvictionEnabled) return
         val lowOrBackground =
             level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
                 level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
@@ -286,9 +289,8 @@ class FossistantApp : Application() {
                 appScope.launch(Dispatchers.IO) {
                     gemmaEngine.releaseMemory()
                 }
-            } else {
-                // Brief app switches shouldn't force a cold Gemma reload; release after 2 minutes idle.
-                gemmaEngine.scheduleDeferredMemoryRelease(delayMs = 120_000L)
+            } else if (Companion.autoUnloadDelaySec > 0) {
+                gemmaEngine.scheduleDeferredMemoryRelease(delayMs = Companion.autoUnloadDelaySec * 1000L)
             }
         }
         val criticalMemory =
@@ -318,11 +320,19 @@ class FossistantApp : Application() {
     }
 
     internal fun syncRuntimeSettings() {
+        if (::memoryManager.isInitialized) {
+            memoryManager.isMemoryEnabled = Companion.aiMemoryEnabled
+        }
         if (::gemmaEngine.isInitialized) {
+            gemmaEngine.isMemoryEnabled = Companion.aiMemoryEnabled
             gemmaEngine.aiName = Companion.customAiName
+            gemmaEngine.characterPersona = Companion.characterPersona
+            gemmaEngine.responseLength = Companion.responseLength
             gemmaEngine.customPersonalityInstructions = Companion.customPersonalityInstructions
             gemmaEngine.hardwareBackend = Companion.primaryHardwareBackend
             gemmaEngine.limitCompute = Companion.limitCompute
+            gemmaEngine.generationTemperature = Companion.generationTemperature
+            gemmaEngine.maxContextTokensCap = Companion.maxContextTokensCap
             gemmaEngine.allowSpeculativeDecoding = Companion.useMtp
             gemmaEngine.strictToolCalls = Companion.strictToolCalls
             gemmaEngine.nativeVoiceInput = Companion.gemmaVoiceInput
@@ -356,6 +366,9 @@ class FossistantApp : Application() {
         @Volatile
         var pendingProjectChatId: String? = null
 
+        @Volatile
+        var pendingSharedAttachments: List<org.fossistant.assistant.model.MediaAttachment> = emptyList()
+
         /** Home Assistant server (e.g. http://192.168.1.10:8123) and long-lived access token. */
         @Volatile
         var homeAssistantUrl: String = ""
@@ -388,6 +401,9 @@ class FossistantApp : Application() {
         var wakeWordSensitivity: Float = 0.65f
 
         @Volatile
+        var wakeWordScreenOnOnly: Boolean = false
+
+        @Volatile
         var customAiName: String = "Fossistant"
 
         @Volatile
@@ -395,6 +411,33 @@ class FossistantApp : Application() {
 
         @Volatile
         var currentMoodTheme: BlobMoodTheme = BlobMoodTheme.COSMIC_NEBULA
+
+        @Volatile
+        var colorMode: org.fossistant.assistant.model.AppColorMode =
+            org.fossistant.assistant.model.AppColorMode.DARK
+
+        @Volatile
+        var syncLauncherIconWithTheme: Boolean = false
+
+        @Volatile
+        var characterPersona: org.fossistant.assistant.model.AiCharacterPersona =
+            org.fossistant.assistant.model.AiCharacterPersona.EMPATHETIC_COMPANION
+
+        @Volatile
+        var responseLength: org.fossistant.assistant.model.ResponseLengthPreference =
+            org.fossistant.assistant.model.ResponseLengthPreference.BALANCED
+
+        @Volatile
+        var aiMemoryEnabled: Boolean = true
+
+        @Volatile
+        var memorySmartEvictionEnabled: Boolean = true
+
+        @Volatile
+        var voiceProfilesEnabled: Boolean = true
+
+        @Volatile
+        var soundNotificationsEnabled: Boolean = true
 
         @Volatile
         var whisperHardwareBackend: HardwareInferenceBackend = HardwareInferenceBackend.AUTO
@@ -414,6 +457,17 @@ class FossistantApp : Application() {
         /** Keep the phone responsive while a model runs (fewer threads, lower priority, paced tokens). */
         @Volatile
         var limitCompute: Boolean = false
+
+        @Volatile
+        var generationTemperature: Float = 0.7f
+
+        /** Optional upper limit on context tokens (0 = Auto up to device limit). */
+        @Volatile
+        var maxContextTokensCap: Int = 0
+
+        /** Seconds before releasing model memory in background (0 = keep loaded unless critical). */
+        @Volatile
+        var autoUnloadDelaySec: Int = 120
 
         @Volatile
         var useMtp: Boolean = true
@@ -448,10 +502,25 @@ class FossistantApp : Application() {
             isVoiceTriggerEnabled = prefs.getBoolean("voice_trigger_enabled", true)
             wakeWordPhrase = prefs.getString("wake_word_phrase", "Hey Fossistant") ?: "Hey Fossistant"
             wakeWordSensitivity = prefs.getFloat("wake_word_sensitivity", 0.65f)
+            wakeWordScreenOnOnly = prefs.getBoolean("wake_word_screen_on_only", false)
             customAiName = prefs.getString("custom_ai_name", "Fossistant") ?: "Fossistant"
             customPersonalityInstructions = prefs.getString("custom_personality_instructions", "") ?: ""
             val themeName = prefs.getString("blob_mood_theme", BlobMoodTheme.COSMIC_NEBULA.name)
             currentMoodTheme = BlobMoodTheme.entries.firstOrNull { it.name == themeName } ?: BlobMoodTheme.COSMIC_NEBULA
+            val colorModeStr = prefs.getString("app_color_mode", org.fossistant.assistant.model.AppColorMode.DARK.name)
+            colorMode = org.fossistant.assistant.model.AppColorMode.entries.firstOrNull { it.name == colorModeStr }
+                ?: org.fossistant.assistant.model.AppColorMode.DARK
+            syncLauncherIconWithTheme = prefs.getBoolean("sync_launcher_icon", false)
+            val personaStr = prefs.getString("character_persona", null)
+            characterPersona = org.fossistant.assistant.model.AiCharacterPersona.entries.firstOrNull { it.name == personaStr }
+                ?: org.fossistant.assistant.model.AiCharacterPersona.EMPATHETIC_COMPANION
+            val lengthStr = prefs.getString("response_length", null)
+            responseLength = org.fossistant.assistant.model.ResponseLengthPreference.entries.firstOrNull { it.name == lengthStr }
+                ?: org.fossistant.assistant.model.ResponseLengthPreference.BALANCED
+            aiMemoryEnabled = prefs.getBoolean("ai_memory_enabled", true)
+            memorySmartEvictionEnabled = prefs.getBoolean("memory_smart_eviction", true)
+            voiceProfilesEnabled = prefs.getBoolean("voice_profiles_enabled", true)
+            soundNotificationsEnabled = prefs.getBoolean("sound_notifications_enabled", true)
             val whisperBackendStr = prefs.getString("whisper_hardware_backend", HardwareInferenceBackend.AUTO.name)
             whisperHardwareBackend = HardwareInferenceBackend.entries.firstOrNull { it.name == whisperBackendStr } ?: HardwareInferenceBackend.AUTO
             val primaryBackendStr = prefs.getString("primary_hardware_backend", HardwareInferenceBackend.AUTO.name)
@@ -464,6 +533,9 @@ class FossistantApp : Application() {
             whisperModelChoice = WhisperModelChoice.entries.firstOrNull { it.name == whisperModelStr } ?: WhisperModelChoice.WHISPER_TINY
             isVoiceDuplexMode = prefs.getBoolean("voice_duplex_mode", false)
             limitCompute = prefs.getBoolean("limit_compute", false)
+            generationTemperature = prefs.getFloat("generation_temperature", 0.7f).coerceIn(0.1f, 1.4f)
+            maxContextTokensCap = prefs.getInt("max_context_tokens_cap", 0)
+            autoUnloadDelaySec = prefs.getInt("auto_unload_delay_sec", 120).coerceIn(0, 600)
             useMtp = prefs.getBoolean("use_mtp", true)
             strictToolCalls = prefs.getBoolean("strict_tool_calls", true)
             gemmaVoiceInput = prefs.getBoolean("gemma_voice_input", false)
@@ -483,21 +555,39 @@ class FossistantApp : Application() {
                 .putBoolean("voice_trigger_enabled", isVoiceTriggerEnabled)
                 .putString("wake_word_phrase", wakeWordPhrase)
                 .putFloat("wake_word_sensitivity", wakeWordSensitivity)
+                .putBoolean("wake_word_screen_on_only", wakeWordScreenOnOnly)
                 .putString("custom_ai_name", customAiName)
                 .putString("custom_personality_instructions", customPersonalityInstructions)
                 .putString("blob_mood_theme", currentMoodTheme.name)
+                .putString("app_color_mode", colorMode.name)
+                .putBoolean("sync_launcher_icon", syncLauncherIconWithTheme)
+                .putString("character_persona", characterPersona.name)
+                .putString("response_length", responseLength.name)
+                .putBoolean("ai_memory_enabled", aiMemoryEnabled)
+                .putBoolean("memory_smart_eviction", memorySmartEvictionEnabled)
+                .putBoolean("voice_profiles_enabled", voiceProfilesEnabled)
+                .putBoolean("sound_notifications_enabled", soundNotificationsEnabled)
                 .putString("whisper_hardware_backend", whisperHardwareBackend.name)
                 .putString("primary_hardware_backend", primaryHardwareBackend.name)
                 .putString("primary_model_choice", primaryModelChoice.name)
                 .putString("whisper_model_choice", whisperModelChoice.name)
                 .putBoolean("whisper_tiny_is_back", true)
                 .putString("home_assistant_url", homeAssistantUrl)
-                .putString(
-                    "home_assistant_token",
-                    org.fossistant.assistant.util.SecretCipher.encrypt(homeAssistantToken)
-                )
+                .apply {
+                    val encryptedHaToken = if (homeAssistantToken.isBlank()) {
+                        ""
+                    } else {
+                        org.fossistant.assistant.util.SecretCipher.encryptOrNull(homeAssistantToken)
+                    }
+                    if (encryptedHaToken != null) {
+                        putString("home_assistant_token", encryptedHaToken)
+                    }
+                }
                 .putBoolean("voice_duplex_mode", isVoiceDuplexMode)
                 .putBoolean("limit_compute", limitCompute)
+                .putFloat("generation_temperature", generationTemperature)
+                .putInt("max_context_tokens_cap", maxContextTokensCap)
+                .putInt("auto_unload_delay_sec", autoUnloadDelaySec)
                 .putBoolean("use_mtp", useMtp)
                 .putBoolean("strict_tool_calls", strictToolCalls)
                 .putBoolean("gemma_voice_input", gemmaVoiceInput)
@@ -506,6 +596,7 @@ class FossistantApp : Application() {
                 .putString("preferred_language", preferredLanguageCode)
                 .apply()
             instance?.syncRuntimeSettings()
+            org.fossistant.assistant.ui.AssistantWidgetProvider.refreshAll(context)
             _settingsRevision.value = _settingsRevision.value + 1L
         }
     }

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
@@ -33,6 +35,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
@@ -42,6 +45,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -88,36 +92,54 @@ private val Body = Color(0xFFE2E8F0)
 @Composable
 fun OnboardingScreen(uiState: AssistantUiState, viewModel: AssistantViewModel) {
     var step by rememberSaveable { mutableIntStateOf(0) }
+    var pendingAiName by remember(uiState.aiName) { mutableStateOf(uiState.aiName) }
     val steps = 5
     val accent = uiState.moodTheme.primaryAccent
+    val canDismissEarly = org.fossistant.assistant.FossistantApp.isOnboardingCompleted
+
+    BackHandler(enabled = step > 0 || canDismissEarly) {
+        if (step > 0) step-- else viewModel.finishOnboarding()
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
             .systemBarsPadding()
+            .imePadding()
             .padding(horizontal = 22.dp, vertical = 12.dp)
     ) {
-        // Step dots
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-            horizontalArrangement = Arrangement.Center
-        ) {
-            repeat(steps) { i ->
-                Box(
-                    modifier = Modifier
-                        .padding(horizontal = 4.dp)
-                        .size(if (i == step) 10.dp else 7.dp)
-                        .clip(CircleShape)
-                        .background(if (i <= step) accent else Color(0xFF334155))
-                )
+        // Step dots (+ Close button when reopened from Settings)
+        Box(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+            Row(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                repeat(steps) { i ->
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 4.dp)
+                            .size(if (i == step) 10.dp else 7.dp)
+                            .clip(CircleShape)
+                            .background(if (i <= step) accent else Color(0xFF334155))
+                    )
+                }
+            }
+            if (canDismissEarly) {
+                IconButton(
+                    onClick = { viewModel.finishOnboarding() },
+                    modifier = Modifier.align(Alignment.CenterEnd)
+                ) {
+                    Icon(Icons.Default.Close, contentDescription = "Close setup guide", tint = Muted)
+                }
             }
         }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when (step) {
                 0 -> WelcomeStep(uiState)
-                1 -> LanguageStep(uiState, viewModel)
+                1 -> LanguageStep(uiState, viewModel, pendingAiName) { pendingAiName = it }
                 2 -> ModelStep(uiState, viewModel)
                 3 -> PermissionsStep()
                 else -> TourStep()
@@ -139,7 +161,12 @@ fun OnboardingScreen(uiState: AssistantUiState, viewModel: AssistantViewModel) {
                 Spacer(Modifier.width(8.dp))
             }
             Button(
-                onClick = { if (step < steps - 1) step++ else viewModel.finishOnboarding() },
+                onClick = {
+                    if (step == 1 && pendingAiName.isNotBlank() && pendingAiName != uiState.aiName) {
+                        viewModel.setAiName(pendingAiName)
+                    }
+                    if (step < steps - 1) step++ else viewModel.finishOnboarding()
+                },
                 enabled = modelsReady,
                 colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color.Black)
             ) {
@@ -174,19 +201,23 @@ private fun WelcomeStep(uiState: AssistantUiState) {
         Text("Private. Intelligent. Entirely on your phone.", color = Muted, fontSize = 15.sp, textAlign = TextAlign.Center)
         Spacer(Modifier.height(22.dp))
         InfoCard(Icons.Default.Lock, "Nothing leaves your phone", "Gemma 4 and Whisper run on your phone's GPU and CPU. No account, no cloud, no tracking.")
-        InfoCard(Icons.Default.Mic, "Talk or type", "Speak naturally in 100 languages, interrupt it mid-sentence, or chat by text.")
+        InfoCard(Icons.Default.Mic, "Talk or type", "Speak naturally in ${SupportedLanguage.entries.size - 1} languages, interrupt mid-sentence, or chat by text.")
         InfoCard(Icons.Default.CheckCircle, "Works offline", "Only web search and downloads use the internet, and only when you ask.")
     }
 }
 
 @Composable
-private fun LanguageStep(uiState: AssistantUiState, viewModel: AssistantViewModel) {
+private fun LanguageStep(
+    uiState: AssistantUiState,
+    viewModel: AssistantViewModel,
+    name: String,
+    onNameChange: (String) -> Unit
+) {
     var query by remember { mutableStateOf("") }
-    var name by remember { mutableStateOf(uiState.aiName) }
     val languages = SupportedLanguage.entries.filter { query.isBlank() || it.displayName.contains(query, ignoreCase = true) }
     val voices = FastMultilingualTtsEngine.profilesForLanguage(uiState.selectedLanguage)
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         StepTitle("Language & voice", "Whisper listens in this language and replies are spoken in it. Automatic detects what you speak each time.")
         OutlinedTextField(
             value = query,
@@ -244,7 +275,7 @@ private fun LanguageStep(uiState: AssistantUiState, viewModel: AssistantViewMode
         Spacer(Modifier.height(10.dp))
         OutlinedTextField(
             value = name,
-            onValueChange = { name = it.take(24) },
+            onValueChange = { onNameChange(it.take(24)) },
             label = { Text("Assistant name") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
@@ -259,6 +290,19 @@ private fun LanguageStep(uiState: AssistantUiState, viewModel: AssistantViewMode
 
 @Composable
 private fun ModelStep(uiState: AssistantUiState, viewModel: AssistantViewModel) {
+    val context = LocalContext.current
+    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        viewModel.startModelDownload()
+    }
+    val startDownloadWithNotification: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            viewModel.startModelDownload()
+        }
+    }
     val progress = uiState.modelDownload
     val ready = viewModel.areModelsReady() && progress.phase != Phase.PREPARING
     val toDownload = remember(progress.phase) { viewModel.modelBytesToDownload() }
@@ -288,18 +332,18 @@ private fun ModelStep(uiState: AssistantUiState, viewModel: AssistantViewModel) 
         }
         Spacer(Modifier.height(12.dp))
         when (progress.phase) {
-            Phase.IDLE, Phase.DONE -> Button(onClick = { viewModel.startModelDownload() }, modifier = Modifier.fillMaxWidth()) {
+            Phase.IDLE, Phase.DONE -> Button(onClick = startDownloadWithNotification, modifier = Modifier.fillMaxWidth()) {
                 Text("Download models")
             }
             Phase.WAITING_FOR_WIFI -> {
                 Text("Connect to Wi-Fi, or switch off \"Wi-Fi only\" to use mobile data.", color = Color(0xFFFBBF24), fontSize = 13.sp)
                 Spacer(Modifier.height(8.dp))
-                Button(onClick = { viewModel.startModelDownload() }, modifier = Modifier.fillMaxWidth()) { Text("Try again") }
+                Button(onClick = startDownloadWithNotification, modifier = Modifier.fillMaxWidth()) { Text("Try again") }
             }
             Phase.ERROR -> {
                 Text(progress.error ?: "Download failed", color = Color(0xFFF87171), fontSize = 13.sp)
                 Spacer(Modifier.height(8.dp))
-                Button(onClick = { viewModel.startModelDownload() }, modifier = Modifier.fillMaxWidth()) { Text("Resume download") }
+                Button(onClick = startDownloadWithNotification, modifier = Modifier.fillMaxWidth()) { Text("Resume download") }
             }
             Phase.DOWNLOADING, Phase.VERIFYING, Phase.PREPARING -> {
                 Text(
@@ -335,7 +379,7 @@ private fun ModelStep(uiState: AssistantUiState, viewModel: AssistantViewModel) 
             }
         }
         Spacer(Modifier.height(10.dp))
-        Text("Keep the app open while it downloads; a paused download continues where it stopped.", color = Muted, fontSize = 12.sp)
+        Text("Downloads continue in a background notification; paused downloads resume where they stopped.", color = Muted, fontSize = 12.sp)
     }
 }
 
@@ -357,9 +401,9 @@ private fun PermissionsStep() {
                 granted(Manifest.permission.CALL_PHONE, Manifest.permission.SEND_SMS)) {
                 launcher.launch(arrayOf(Manifest.permission.CALL_PHONE, Manifest.permission.SEND_SMS))
             }
-            PermissionCard(Icons.Default.CalendarMonth, "Contacts, calendar & location", "Calling by name, your schedule, the morning briefing and local weather.",
-                granted(Manifest.permission.READ_CONTACTS, Manifest.permission.READ_CALENDAR, Manifest.permission.ACCESS_COARSE_LOCATION)) {
-                launcher.launch(arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.READ_CALENDAR, Manifest.permission.ACCESS_COARSE_LOCATION))
+            PermissionCard(Icons.Default.CalendarMonth, "Contacts, calendar & location", "Calling by name, creating or rescheduling events, the morning briefing and local weather.",
+                granted(Manifest.permission.READ_CONTACTS, Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR, Manifest.permission.ACCESS_COARSE_LOCATION)) {
+                launcher.launch(arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR, Manifest.permission.ACCESS_COARSE_LOCATION))
             }
             PermissionCard(Icons.Default.CameraAlt, "Camera", "Ask about what the live camera sees, or take a photo to discuss.", granted(Manifest.permission.CAMERA)) {
                 launcher.launch(arrayOf(Manifest.permission.CAMERA))

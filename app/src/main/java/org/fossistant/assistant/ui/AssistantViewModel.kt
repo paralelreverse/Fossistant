@@ -57,7 +57,9 @@ data class PreviousChatSession(
     /** Hidden from the chat list until unlocked with fingerprint / screen lock. */
     val locked: Boolean = false,
     /** The project this chat belongs to, if any. */
-    val projectId: String? = null
+    val projectId: String? = null,
+    val pinned: Boolean = false,
+    val updatedAtEpochMs: Long = 0L
 )
 
 data class AssistantUiState(
@@ -90,23 +92,26 @@ data class AssistantUiState(
     val voiceTriggerEnabled: Boolean = FossistantApp.isVoiceTriggerEnabled,
     val wakeWordPhrase: String = FossistantApp.wakeWordPhrase,
     val wakeWordSensitivity: Float = FossistantApp.wakeWordSensitivity,
+    val wakeWordScreenOnOnly: Boolean = FossistantApp.wakeWordScreenOnOnly,
     val backgroundMicRmsDb: Float = 0f,
-    val voiceProfilesEnabled: Boolean = true,
+    val voiceProfilesEnabled: Boolean = FossistantApp.voiceProfilesEnabled,
     val selectedLanguage: SupportedLanguage = SupportedLanguage.AUTO,
     val selectedVoiceProfile: FastTtsVoiceProfile = FastMultilingualTtsEngine.defaultProfileFor(SupportedLanguage.AUTO),
     // Blob Color & Whole-App Mood + AI Character, AI Name & Response Length Customization
     val moodTheme: BlobMoodTheme = FossistantApp.currentMoodTheme,
+    val colorMode: org.fossistant.assistant.model.AppColorMode = FossistantApp.colorMode,
+    val syncLauncherIconWithTheme: Boolean = FossistantApp.syncLauncherIconWithTheme,
     val aiName: String = FossistantApp.customAiName,
     val customPersonalityInstructions: String = FossistantApp.customPersonalityInstructions,
-    val characterPersona: AiCharacterPersona = AiCharacterPersona.EMPATHETIC_COMPANION,
-    val responseLength: ResponseLengthPreference = ResponseLengthPreference.BALANCED,
+    val characterPersona: AiCharacterPersona = FossistantApp.characterPersona,
+    val responseLength: ResponseLengthPreference = FossistantApp.responseLength,
     // Live Camera Viewfinder State
     val isLiveCameraActive: Boolean = false,
     // Persistent On-Device AI Memory System
-    val aiMemoryEnabled: Boolean = true,
+    val aiMemoryEnabled: Boolean = FossistantApp.aiMemoryEnabled,
     val memoryFacts: List<MemoryFact> = emptyList(),
-    val memorySmartEvictionEnabled: Boolean = true,
-    val soundNotificationsEnabled: Boolean = true,
+    val memorySmartEvictionEnabled: Boolean = FossistantApp.memorySmartEvictionEnabled,
+    val soundNotificationsEnabled: Boolean = FossistantApp.soundNotificationsEnabled,
     // Hardware Acceleration Settings & Dynamic Model Display Name
     val primaryModelChoice: PrimaryLlmModel = FossistantApp.primaryModelChoice,
     val primaryModelDisplayName: String = FossistantApp.primaryModelChoice.displayName,
@@ -119,6 +124,11 @@ data class AssistantUiState(
     val mtpEnabled: Boolean = FossistantApp.useMtp,
     val strictToolCalls: Boolean = FossistantApp.strictToolCalls,
     val gemmaVoiceInput: Boolean = FossistantApp.gemmaVoiceInput,
+    val contextUsedTokens: Int = 0,
+    val contextMaxTokens: Int = PrimaryLlmModel.GEMMA_4_E2B.startContextTokens,
+    val generationTemperature: Float = FossistantApp.generationTemperature,
+    val maxContextTokensCap: Int = FossistantApp.maxContextTokensCap,
+    val autoUnloadDelaySec: Int = FossistantApp.autoUnloadDelaySec,
     /** An imported model the user picked that isn't on the device yet: the UI asks for its file. */
     val modelImportRequest: PrimaryLlmModel? = null,
     /** Progress of a running model import (0..1), or null. */
@@ -211,9 +221,18 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                         voiceTriggerEnabled = FossistantApp.isVoiceTriggerEnabled,
                         wakeWordPhrase = FossistantApp.wakeWordPhrase,
                         wakeWordSensitivity = FossistantApp.wakeWordSensitivity,
+                        wakeWordScreenOnOnly = FossistantApp.wakeWordScreenOnOnly,
                         moodTheme = FossistantApp.currentMoodTheme,
+                        colorMode = FossistantApp.colorMode,
+                        syncLauncherIconWithTheme = FossistantApp.syncLauncherIconWithTheme,
                         aiName = FossistantApp.customAiName,
+                        characterPersona = FossistantApp.characterPersona,
+                        responseLength = FossistantApp.responseLength,
                         customPersonalityInstructions = FossistantApp.customPersonalityInstructions,
+                        aiMemoryEnabled = FossistantApp.aiMemoryEnabled,
+                        memorySmartEvictionEnabled = FossistantApp.memorySmartEvictionEnabled,
+                        voiceProfilesEnabled = FossistantApp.voiceProfilesEnabled,
+                        soundNotificationsEnabled = FossistantApp.soundNotificationsEnabled,
                         primaryModelChoice = FossistantApp.primaryModelChoice,
                         primaryModelDisplayName = FossistantApp.primaryModelChoice.displayName,
                         whisperModelChoice = FossistantApp.whisperModelChoice,
@@ -226,6 +245,9 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                         mtpEnabled = FossistantApp.useMtp,
                         strictToolCalls = FossistantApp.strictToolCalls,
                         gemmaVoiceInput = FossistantApp.gemmaVoiceInput,
+                        generationTemperature = FossistantApp.generationTemperature,
+                        maxContextTokensCap = FossistantApp.maxContextTokensCap,
+                        autoUnloadDelaySec = FossistantApp.autoUnloadDelaySec,
                         showOnboarding = !FossistantApp.isOnboardingCompleted,
                         downloadOverWifiOnly = FossistantApp.downloadOverWifiOnly,
                         selectedLanguage = if (!preferredLang.isAuto) preferredLang else state.selectedLanguage,
@@ -297,6 +319,11 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                 _uiState.update { it.copy(gemmaTokPerSec = tokPerSec) }
             }
         }
+        viewModelScope.launch {
+            app.gemmaEngine.contextUsage.collect { (used, cap) ->
+                _uiState.update { it.copy(contextUsedTokens = used, contextMaxTokens = cap) }
+            }
+        }
 
         // Saved chats are shared with the other screen's view model and persisted on disk
         viewModelScope.launch {
@@ -335,12 +362,23 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                 wasSpeaking = speaking
             }
         }
-        // Observe fast TTS real-time audio envelope for audio-synced CosmicAiBlob & Waveform animations
+        // Observe fast TTS real-time audio envelope without triggering 40Hz root UI recompositions:
+        // CosmicAiBlob polls ttsLevelProvider directly inside withFrameNanos; only Agent Mode overlay needs pushes.
         viewModelScope.launch {
             app.ttsEngine.ttsAudioLevel.collect { level ->
-                val quantized = kotlin.math.round(level * 40f) / 40f
-                if (_uiState.value.ttsAudioLevel != quantized) {
-                    _uiState.update { it.copy(ttsAudioLevel = quantized) }
+                if (FossistantAgentAccessibilityService.isAgentModeActive) {
+                    val state = _uiState.value
+                    val activityState = when {
+                        state.isReasoning -> BlobActivityState.AI_REASONING
+                        state.isGenerating || state.isTtsSpeaking -> BlobActivityState.AI_TALKING
+                        sttEngine.currentRmsDb.value > 30f -> BlobActivityState.USER_TALKING
+                        else -> BlobActivityState.IDLE
+                    }
+                    FossistantAgentAccessibilityService.updateFloatingBlobState(
+                        activityState = activityState,
+                        voiceRmsLevel = if (state.isListeningVoice) sttEngine.currentRmsDb.value else 0f,
+                        ttsAudioLevel = level
+                    )
                 }
             }
         }
@@ -352,13 +390,28 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
         }
-        // Observe STT live RMS dB for Cosmic AI Blob voice reactive animations. Quantized to 1 dB so the
-        // whole-screen state is not re-emitted (and recomposed) for every 64ms microphone frame.
+        // Observe STT live RMS dB without triggering 30-50Hz whole-screen recompositions:
+        // CosmicAiBlob polls voiceRmsProvider inside withFrameNanos; _uiState only flips across the 30 dB speech gate.
         viewModelScope.launch {
             sttEngine.currentRmsDb.collect { rms ->
-                val quantized = kotlin.math.round(rms)
-                if (_uiState.value.voiceRmsDb != quantized) {
-                    _uiState.update { it.copy(voiceRmsDb = quantized) }
+                val aboveThreshold = rms > 30f
+                val currentlyAbove = _uiState.value.voiceRmsDb > 30f
+                if (aboveThreshold != currentlyAbove) {
+                    _uiState.update { it.copy(voiceRmsDb = if (aboveThreshold) 40f else 0f) }
+                }
+                if (FossistantAgentAccessibilityService.isAgentModeActive) {
+                    val state = _uiState.value
+                    val activityState = when {
+                        state.isReasoning -> BlobActivityState.AI_REASONING
+                        state.isGenerating || state.isTtsSpeaking -> BlobActivityState.AI_TALKING
+                        aboveThreshold -> BlobActivityState.USER_TALKING
+                        else -> BlobActivityState.IDLE
+                    }
+                    FossistantAgentAccessibilityService.updateFloatingBlobState(
+                        activityState = activityState,
+                        voiceRmsLevel = rms,
+                        ttsAudioLevel = app.ttsEngine.ttsAudioLevel.value
+                    )
                 }
             }
         }
@@ -417,20 +470,29 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             _uiState.collect { state ->
                 if (FossistantAgentAccessibilityService.isAgentModeActive) {
+                    val liveRms = if (state.isListeningVoice) sttEngine.currentRmsDb.value else 0f
                     val activityState = when {
                         state.isReasoning -> BlobActivityState.AI_REASONING
                         state.isGenerating || state.isTtsSpeaking -> BlobActivityState.AI_TALKING
-                        state.voiceRmsDb > 30f -> BlobActivityState.USER_TALKING
+                        liveRms > 30f -> BlobActivityState.USER_TALKING
                         else -> BlobActivityState.IDLE
                     }
                     FossistantAgentAccessibilityService.updateFloatingBlobState(
                         activityState = activityState,
-                        voiceRmsLevel = state.voiceRmsDb,
-                        ttsAudioLevel = state.ttsAudioLevel
+                        voiceRmsLevel = liveRms,
+                        ttsAudioLevel = app.ttsEngine.ttsAudioLevel.value
                     )
                 }
             }
         }
+    }
+
+    /** Zero-recomposition live audio level providers polled inside CosmicAiBlob's frame clock. */
+    val voiceRmsProvider: () -> Float = {
+        if (_uiState.value.isListeningVoice) sttEngine.currentRmsDb.value else 0f
+    }
+    val ttsLevelProvider: () -> Float = {
+        app.ttsEngine.ttsAudioLevel.value
     }
 
     fun dismissError() {
@@ -534,6 +596,13 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun toggleWakeWordScreenOnOnly(enabled: Boolean) {
+        val ctx = getApplication<Application>()
+        FossistantApp.wakeWordScreenOnOnly = enabled
+        FossistantApp.savePreferences(ctx)
+        _uiState.update { it.copy(wakeWordScreenOnOnly = enabled) }
+    }
+
     fun updateWakeWordConfig(phrase: String, sensitivity: Float) {
         val cleanPhrase = phrase.trim().ifEmpty { "Hey Fossistant" }
         val clampedSens = sensitivity.coerceIn(0.10f, 0.95f)
@@ -557,10 +626,31 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(moodTheme = theme) }
     }
 
+    fun setColorMode(mode: org.fossistant.assistant.model.AppColorMode) {
+        val ctx = getApplication<Application>()
+        FossistantApp.colorMode = mode
+        FossistantApp.savePreferences(ctx)
+        _uiState.update { it.copy(colorMode = mode) }
+    }
+
+    fun toggleSyncLauncherIcon(enabled: Boolean) {
+        val ctx = getApplication<Application>()
+        FossistantApp.syncLauncherIconWithTheme = enabled
+        FossistantApp.savePreferences(ctx)
+        if (enabled) {
+            AppIconSwitcher.applyLauncherIconForTheme(ctx, _uiState.value.moodTheme, force = true)
+        }
+        _uiState.update { it.copy(syncLauncherIconWithTheme = enabled) }
+    }
+
     fun updateCharacterAndLength(
         persona: AiCharacterPersona = _uiState.value.characterPersona,
         lengthPref: ResponseLengthPreference = _uiState.value.responseLength
     ) {
+        val ctx = getApplication<Application>()
+        FossistantApp.characterPersona = persona
+        FossistantApp.responseLength = lengthPref
+        FossistantApp.savePreferences(ctx)
         _uiState.update {
             it.copy(
                 characterPersona = persona,
@@ -587,6 +677,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         val ctx = getApplication<Application>()
         FossistantApp.customAiName = cleanName
         FossistantApp.customPersonalityInstructions = customInstructions
+        FossistantApp.characterPersona = persona
+        FossistantApp.responseLength = lengthPref
         FossistantApp.savePreferences(ctx)
         _uiState.update {
             it.copy(
@@ -658,7 +750,11 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun toggleAiMemory(enabled: Boolean) {
+        FossistantApp.aiMemoryEnabled = enabled
+        FossistantApp.savePreferences(getApplication())
+        app.memoryManager.isMemoryEnabled = enabled
         app.gemmaEngine.isMemoryEnabled = enabled
+        app.gemmaEngine.notifyMemoriesChanged()
         _uiState.update { it.copy(aiMemoryEnabled = enabled) }
     }
 
@@ -675,6 +771,36 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         app.memoryManager.clearAll()
     }
 
+    fun stopGeneration() {
+        activeGenerationJob?.cancel()
+        app.gemmaEngine.cancelCurrentGeneration()
+        app.imageGenEngine.cancelGeneration()
+        app.ttsEngine.stop()
+        _uiState.update { state ->
+            val updated = state.messages.map { msg ->
+                if (msg.isStreaming || msg.isReasoningPhase) {
+                    msg.copy(
+                        isStreaming = false,
+                        isReasoningPhase = false,
+                        text = msg.text.ifBlank { "Stopped." }
+                    )
+                } else {
+                    msg
+                }
+            }
+            state.copy(messages = updated, isGenerating = false, isReasoning = false)
+        }
+    }
+
+    fun renameChatSession(sessionId: String, newTitle: String) {
+        app.chatHistoryStore.rename(sessionId, newTitle)
+    }
+
+    fun toggleChatPinned(sessionId: String) {
+        val current = app.chatHistoryStore.sessions.value.firstOrNull { it.id == sessionId } ?: return
+        app.chatHistoryStore.setPinned(sessionId, !current.pinned)
+    }
+
     fun startNewConversation() {
         val currentMessages = _uiState.value.messages
         val currentSessionId = _uiState.value.currentChatSessionId
@@ -682,6 +808,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             saveCurrentChatSession(currentSessionId, currentMessages)
         }
         activeGenerationJob?.cancel()
+        app.imageGenEngine.cancelGeneration()
         app.ttsEngine.stop()
         app.chatHistoryStore.lastOpenedChatId = null
         viewModelScope.launch {
@@ -719,6 +846,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun clearAllChatSessions() {
         activeGenerationJob?.cancel()
+        app.imageGenEngine.cancelGeneration()
         app.ttsEngine.stop()
         app.chatHistoryStore.clear()
         _uiState.update {
@@ -743,7 +871,9 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                 title = existing?.title ?: title,
                 messages = messages,
                 locked = existing?.locked ?: false,
-                projectId = _uiState.value.activeProjectId
+                projectId = _uiState.value.activeProjectId,
+                pinned = existing?.pinned ?: false,
+                updatedAtEpochMs = System.currentTimeMillis()
             )
         )
     }
@@ -772,12 +902,18 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
      */
     fun restoreLastChat() {
         if (_uiState.value.messages.isNotEmpty()) return
-        val store = app.chatHistoryStore
-        if (System.currentTimeMillis() - store.lastChatUsedAtMs > RESUME_CHAT_WINDOW_MS) return
-        val id = store.lastOpenedChatId ?: return
-        val session = app.chatHistoryStore.sessions.value.firstOrNull { it.id == id } ?: return
-        if (session.locked || session.messages.isEmpty()) return
-        openPreviousChat(session)
+        viewModelScope.launch {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                app.chatHistoryStore.loadIfNeeded()
+            }
+            if (_uiState.value.messages.isNotEmpty()) return@launch
+            val store = app.chatHistoryStore
+            if (System.currentTimeMillis() - store.lastChatUsedAtMs > RESUME_CHAT_WINDOW_MS) return@launch
+            val id = store.lastOpenedChatId ?: return@launch
+            val session = store.sessions.value.firstOrNull { it.id == id } ?: return@launch
+            if (session.locked || session.messages.isEmpty()) return@launch
+            openPreviousChat(session)
+        }
     }
 
     private var backgroundedAtMs = 0L
@@ -805,32 +941,45 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
 
     /** Opens a saved chat by id (e.g. from a scheduled-task notification); locked chats stay closed. */
     fun openChatById(sessionId: String) {
-        val session = app.chatHistoryStore.sessions.value.firstOrNull { it.id == sessionId } ?: return
-        if (session.locked && !_uiState.value.lockedChatsUnlocked) {
-            reportError("That chat is locked. Unlock locked chats in the menu first.")
-            return
+        viewModelScope.launch {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                app.chatHistoryStore.loadIfNeeded()
+            }
+            val session = app.chatHistoryStore.sessions.value.firstOrNull { it.id == sessionId } ?: return@launch
+            if (session.locked && !_uiState.value.lockedChatsUnlocked) {
+                reportError("That chat is locked. Unlock locked chats in the menu first.")
+                return@launch
+            }
+            openPreviousChat(session)
         }
-        openPreviousChat(session)
     }
 
     /** Starts a new chat inside a project. */
     fun startProjectChat(projectId: String) {
-        val project = app.features.projects.get(projectId) ?: return
-        startNewConversation()
-        _uiState.update {
-            it.copy(activeProjectId = project.id, activeProjectName = project.name, screenMode = AppScreenMode.TEXT_CHAT)
+        viewModelScope.launch {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                app.features.projects.loadIfNeeded()
+            }
+            val project = app.features.projects.get(projectId) ?: return@launch
+            startNewConversation()
+            _uiState.update {
+                it.copy(activeProjectId = project.id, activeProjectName = project.name, screenMode = AppScreenMode.TEXT_CHAT)
+            }
         }
     }
 
-    fun exportData(target: Uri) {
+    fun exportData(target: Uri, password: String = "") {
         _uiState.update { it.copy(isBackupRunning = true, backupStatus = "Exporting your data...") }
         viewModelScope.launch {
-            val result = org.fossistant.assistant.features.DataBackup.export(getApplication(), target)
+            val result = org.fossistant.assistant.features.DataBackup.export(getApplication(), target, password)
             _uiState.update {
                 it.copy(
                     isBackupRunning = false,
                     backupStatus = result.fold(
-                        { s -> "Exported ${s.chats} chats, ${s.attachments} pictures and files, and ${s.files} other files (memories, skills, projects, recordings, settings)." },
+                        { s ->
+                            val encNote = if (password.isNotBlank()) " (AES-256 encrypted)" else ""
+                            "Exported ${s.chats} chats, ${s.attachments} pictures and files, and ${s.files} other files (memories, skills, projects, recordings, settings)$encNote."
+                        },
                         { e -> "Export failed: ${e.message}" }
                     )
                 )
@@ -838,10 +987,10 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun importData(source: Uri) {
+    fun importData(source: Uri, password: String = "") {
         _uiState.update { it.copy(isBackupRunning = true, backupStatus = "Importing your data...") }
         viewModelScope.launch {
-            val result = org.fossistant.assistant.features.DataBackup.import(getApplication(), source)
+            val result = org.fossistant.assistant.features.DataBackup.import(getApplication(), source, password)
             _uiState.update {
                 it.copy(
                     isBackupRunning = false,
@@ -891,6 +1040,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun disarmImageGen() {
+        app.imageGenEngine.cancelGeneration()
+        app.imageGenEngine.release()
         _uiState.update { it.copy(imageGenArmed = null) }
     }
 
@@ -907,29 +1058,40 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         val userMessage = ChatMessage(id = UUID.randomUUID().toString(), isUser = true, text = prompt, attachments = attachments)
         val answerId = UUID.randomUUID().toString()
         activeGenerationJob?.cancel()
+        app.imageGenEngine.cancelGeneration()
         app.ttsEngine.stop()
         app.gemmaEngine.cancelCurrentGeneration()
         val verb = if (source != null) "Editing your picture" else "Drawing"
-        fun post(message: ChatMessage, busy: Boolean) = _uiState.update { state ->
-            val index = state.messages.indexOfFirst { it.id == answerId }
-            val list = if (index >= 0) state.messages.toMutableList().apply { set(index, message) } else state.messages + message
-            state.copy(messages = list, isGenerating = busy)
-        }
         _uiState.update {
             it.copy(
                 screenMode = AppScreenMode.TEXT_CHAT,
                 isSideMenuOpen = false,
-                messages = it.messages + userMessage,
+                messages = it.messages + userMessage + ChatMessage(
+                    id = answerId,
+                    isUser = false,
+                    text = "$verb with ${choice.displayName}…",
+                    isStreaming = true,
+                    modelName = choice.displayName
+                ),
                 pendingAttachments = emptyList(),
                 isGenerating = true,
                 isReasoning = false,
                 errorMessage = null
             )
         }
-        post(ChatMessage(id = answerId, isUser = false, text = "$verb with ${choice.displayName}…", isStreaming = true, modelName = choice.displayName), true)
+        val targetSessionId = _uiState.value.currentChatSessionId
+        fun post(message: ChatMessage, busy: Boolean) = _uiState.update { state ->
+            if (state.currentChatSessionId != targetSessionId) return@update state
+            val index = state.messages.indexOfFirst { it.id == answerId }
+            val list = if (index >= 0) state.messages.toMutableList().apply { set(index, message) } else state.messages + message
+            state.copy(messages = list, isGenerating = busy)
+        }
         activeGenerationJob = viewModelScope.launch {
+            var initBitmap: android.graphics.Bitmap? = null
             try {
-                val initBitmap = source?.let { loadAttachmentBitmap(it) }
+                // Free Gemma weights before loading Stable Diffusion so 8 GB devices don't OOM.
+                app.gemmaEngine.releaseMemory()
+                initBitmap = source?.let { loadAttachmentBitmap(it) }
                 val started = System.currentTimeMillis()
                 val file = app.imageGenEngine.generate(choice, prompt, initImage = initBitmap) { step, steps ->
                     post(
@@ -959,8 +1121,12 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                     false
                 )
             } finally {
-                _uiState.update { it.copy(isGenerating = false) }
-                saveCurrentChatSession(_uiState.value.currentChatSessionId, _uiState.value.messages)
+                initBitmap?.let { if (!it.isRecycled) runCatching { it.recycle() } }
+                val current = _uiState.value
+                if (current.currentChatSessionId == targetSessionId) {
+                    _uiState.update { it.copy(isGenerating = false) }
+                    saveCurrentChatSession(targetSessionId, _uiState.value.messages)
+                }
             }
         }
     }
@@ -971,6 +1137,21 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                 val uri = Uri.parse(attachment.uriString)
                 val isLocalFile = uri.scheme == null || uri.scheme == "file"
                 val localPath = if (isLocalFile) (uri.path ?: attachment.uriString) else null
+                val orientation = runCatching {
+                    if (localPath != null) {
+                        android.media.ExifInterface(localPath).getAttributeInt(
+                            android.media.ExifInterface.TAG_ORIENTATION,
+                            android.media.ExifInterface.ORIENTATION_NORMAL
+                        )
+                    } else {
+                        getApplication<Application>().contentResolver.openInputStream(uri)?.use {
+                            android.media.ExifInterface(it).getAttributeInt(
+                                android.media.ExifInterface.TAG_ORIENTATION,
+                                android.media.ExifInterface.ORIENTATION_NORMAL
+                            )
+                        }
+                    }
+                }.getOrNull() ?: android.media.ExifInterface.ORIENTATION_NORMAL
                 val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 if (localPath != null) {
                     android.graphics.BitmapFactory.decodeFile(localPath, bounds)
@@ -984,13 +1165,14 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                 var sample = 1
                 while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 512) sample *= 2
                 val decodeOpts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
-                if (localPath != null) {
+                val bmp = if (localPath != null) {
                     android.graphics.BitmapFactory.decodeFile(localPath, decodeOpts)
                 } else {
                     getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
                         android.graphics.BitmapFactory.decodeStream(input, null, decodeOpts)
                     }
-                }
+                } ?: return@runCatching null
+                org.fossistant.assistant.engine.MultimodalChunkProcessor(getApplication()).applyExifOrientation(bmp, orientation)
             }.getOrNull()
         }
 
@@ -1095,9 +1277,10 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     ): MediaAttachment {
         val ctx = getApplication<Application>()
         val file = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val target = File(ctx.cacheDir, "$filePrefix${System.currentTimeMillis()}.jpg").apply { writeBytes(jpeg) }
+            val shotDir = File(ctx.cacheDir, "screenshots").apply { mkdirs() }
+            val target = File(shotDir, "$filePrefix${System.currentTimeMillis()}.jpg").apply { writeBytes(jpeg) }
             runCatching {
-                ctx.cacheDir.listFiles { f -> f.name.startsWith(filePrefix) && f != target }?.forEach { it.delete() }
+                shotDir.listFiles { f -> f.name.startsWith(filePrefix) && f != target }?.forEach { it.delete() }
             }
             target
         }
@@ -1151,9 +1334,12 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     fun startDeepResearch(question: String) {
         val q = question.trim()
         if (q.isEmpty()) return
+        val targetSessionId = _uiState.value.currentChatSessionId
         val userMessage = ChatMessage(id = UUID.randomUUID().toString(), isUser = true, text = "Deep research: $q")
         val answerId = UUID.randomUUID().toString()
         activeGenerationJob?.cancel()
+        app.imageGenEngine.cancelGeneration()
+        app.gemmaEngine.cancelCurrentGeneration()
         app.ttsEngine.stop()
         _uiState.update {
             it.copy(
@@ -1177,20 +1363,30 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                         errorMessage = if (update.failed) update.status else null
                     )
                     _uiState.update { state ->
+                        if (state.currentChatSessionId != targetSessionId) return@update state
                         val index = state.messages.indexOfFirst { it.id == answerId }
                         val list = if (index >= 0) state.messages.toMutableList().apply { set(index, message) } else state.messages + message
                         state.copy(messages = list, isReasoning = !update.done, isGenerating = false)
                     }
                 }
-                app.gemmaEngine.recordExternalTurn(userMessage.text, _uiState.value.messages.lastOrNull { it.id == answerId }?.text.orEmpty())
+                if (_uiState.value.currentChatSessionId == targetSessionId) {
+                    app.gemmaEngine.recordExternalTurn(
+                        userMessage.text,
+                        _uiState.value.messages.lastOrNull { it.id == answerId }?.text.orEmpty()
+                    )
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (t: Throwable) {
                 org.fossistant.assistant.util.AppLogger.e("AssistantViewModel", "Deep research failed", t)
-                _uiState.update { it.copy(errorMessage = "Deep research failed: ${t.message}") }
+                if (_uiState.value.currentChatSessionId == targetSessionId) {
+                    _uiState.update { it.copy(errorMessage = "Deep research failed: ${t.message}") }
+                }
             } finally {
-                _uiState.update { it.copy(isReasoning = false, isGenerating = false) }
-                saveCurrentChatSession(_uiState.value.currentChatSessionId, _uiState.value.messages)
+                if (_uiState.value.currentChatSessionId == targetSessionId) {
+                    _uiState.update { it.copy(isReasoning = false, isGenerating = false) }
+                    saveCurrentChatSession(targetSessionId, _uiState.value.messages)
+                }
             }
         }
     }
@@ -1201,10 +1397,14 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         if (currentMessages.isNotEmpty() && currentSessionId != session.id) {
             saveCurrentChatSession(currentSessionId, currentMessages)
         }
+        activeGenerationJob?.cancel()
+        app.imageGenEngine.cancelGeneration()
+        app.gemmaEngine.cancelCurrentGeneration()
+        app.ttsEngine.stop()
+        sttEngine.stopListening()
         if (session.messages.isNotEmpty()) {
             app.chatHistoryStore.lastOpenedChatId = session.id
             // Give Gemma the reopened chat as its conversation history, so it remembers what was said there.
-            activeGenerationJob?.cancel()
             app.gemmaEngine.loadConversation(session.messages)
             val project = session.projectId?.let { id -> app.features.projects.get(id) }
             _uiState.update {
@@ -1213,6 +1413,11 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                     currentChatSessionId = session.id,
                     activeProjectId = project?.id,
                     activeProjectName = project?.name,
+                    pendingAttachments = emptyList(),
+                    isReasoning = false,
+                    isGenerating = false,
+                    isListeningVoice = false,
+                    liveVoicePartial = "",
                     screenMode = AppScreenMode.TEXT_CHAT,
                     isSideMenuOpen = false
                 )
@@ -1222,6 +1427,11 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                 it.copy(
                     messages = emptyList(),
                     currentChatSessionId = session.id,
+                    pendingAttachments = emptyList(),
+                    isReasoning = false,
+                    isGenerating = false,
+                    isListeningVoice = false,
+                    liveVoicePartial = "",
                     screenMode = AppScreenMode.OPEN_HOME,
                     isSideMenuOpen = false
                 )
@@ -1399,30 +1609,49 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                 var spokenCharCount = 0
                 var spokenText = ""
                 var isFirstTtsChunk = true
+                var lastUiEmitMs = 0L
+                var lastUiReasoningPhase: Boolean? = null
+                var lastUiToolCount = -1
 
-                val turnContext = app.features.turnContext(prompt, stateSnapshot.activeProjectId)
+                val turnContext = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    app.features.turnContext(prompt, stateSnapshot.activeProjectId)
+                }
                 app.gemmaEngine.processUserTurn(
                     prompt = if (voiceClip != null) "" else prompt.ifEmpty { "Describe what you see in the attached image or context." },
                     attachments = attachments,
                     enableReasoning = enableReasoning,
                     turnContext = turnContext
                 ).collect { assistantMsg ->
-                    _uiState.update { state ->
-                        val existingIdx = state.messages.indexOfFirst { it.id == assistantMsg.id }
-                        val updatedList = if (existingIdx >= 0) {
-                            state.messages.toMutableList().apply { set(existingIdx, assistantMsg) }
-                        } else {
-                            state.messages + assistantMsg
+                    val nowMs = android.os.SystemClock.elapsedRealtime()
+                    val phaseChanged = lastUiReasoningPhase != assistantMsg.isReasoningPhase
+                    val toolsChanged = lastUiToolCount != assistantMsg.toolExecutions.size
+                    val mustFlushUi = lastUiEmitMs == 0L ||
+                        !assistantMsg.isStreaming ||
+                        phaseChanged ||
+                        toolsChanged ||
+                        assistantMsg.errorMessage != null ||
+                        (nowMs - lastUiEmitMs) >= 50L
+                    if (mustFlushUi) {
+                        lastUiEmitMs = nowMs
+                        lastUiReasoningPhase = assistantMsg.isReasoningPhase
+                        lastUiToolCount = assistantMsg.toolExecutions.size
+                        _uiState.update { state ->
+                            val existingIdx = state.messages.indexOfFirst { it.id == assistantMsg.id }
+                            val updatedList = if (existingIdx >= 0) {
+                                state.messages.toMutableList().apply { set(existingIdx, assistantMsg) }
+                            } else {
+                                state.messages + assistantMsg
+                            }
+                            state.copy(
+                                messages = updatedList,
+                                // Stay in AI_REASONING while the model is in its <think> phase;
+                                // once visible answer tokens stream, switch to AI_TALKING!
+                                isReasoning = assistantMsg.isReasoningPhase,
+                                isGenerating = assistantMsg.isStreaming && !assistantMsg.isReasoningPhase,
+                                isGemmaLoadedInRam = app.gemmaEngine.isNativeModelLoaded,
+                                errorMessage = assistantMsg.errorMessage ?: state.errorMessage
+                            )
                         }
-                        state.copy(
-                            messages = updatedList,
-                            // Stay in AI_REASONING while the model is in its <think> phase;
-                            // once visible answer tokens stream, switch to AI_TALKING!
-                            isReasoning = assistantMsg.isReasoningPhase,
-                            isGenerating = assistantMsg.isStreaming && !assistantMsg.isReasoningPhase,
-                            isGemmaLoadedInRam = app.gemmaEngine.isNativeModelLoaded,
-                            errorMessage = assistantMsg.errorMessage ?: state.errorMessage
-                        )
                     }
 
                     // Streaming Parallel TTS: Speak sentences in parallel as tokens stream from the model!
@@ -1519,7 +1748,80 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun resolvePendingToolConfirmation(confirmed: Boolean) {
+        viewModelScope.launch {
+            val result = app.gemmaEngine.resolvePendingConfirmation(confirmed) ?: return@launch
+            val currentMessages = _uiState.value.messages
+            val idx = currentMessages.indexOfLast { msg ->
+                !msg.isUser && msg.toolExecutions.any { it.awaitingConfirmation }
+            }
+            if (idx >= 0) {
+                val updated = currentMessages.toMutableList()
+                val old = updated[idx]
+                val newTools = old.toolExecutions.map { tool ->
+                    if (tool.awaitingConfirmation) result else tool
+                }
+                val note = result.summary.takeIf { it.isNotBlank() }
+                    ?: if (confirmed) "Done." else "Action cancelled."
+                val newText = if (old.text.isBlank()) note else "${old.text.trimEnd()}\n\n$note"
+                updated[idx] = old.copy(text = newText, toolExecutions = newTools)
+                _uiState.update { it.copy(messages = updated) }
+                saveCurrentChatSession(_uiState.value.currentChatSessionId, updated)
+            }
+        }
+    }
+
+    fun regenerateLastResponse(forceReasoning: Boolean? = null) {
+        val current = _uiState.value.messages
+        val lastUserIdx = current.indexOfLast { it.isUser }
+        if (lastUserIdx < 0) return
+        val userMsg = current[lastUserIdx]
+        val prior = current.take(lastUserIdx)
+        activeGenerationJob?.cancel()
+        app.imageGenEngine.cancelGeneration()
+        app.gemmaEngine.cancelCurrentGeneration()
+        app.ttsEngine.stop()
+        app.gemmaEngine.loadConversation(prior)
+        _uiState.update { state ->
+            state.copy(
+                messages = prior,
+                pendingAttachments = userMsg.attachments,
+                isReasoningToggleEnabled = forceReasoning ?: state.isReasoningToggleEnabled,
+                isReasoning = false,
+                isGenerating = false
+            )
+        }
+        val promptToSend = if (userMsg.text == "(Voice message)" || userMsg.text.startsWith("[Attached ")) "" else userMsg.text
+        sendPrompt(promptToSend)
+    }
+
+    fun editAndResendUserMessage(messageId: String, newText: String) {
+        val trimmed = newText.trim()
+        val current = _uiState.value.messages
+        val idx = current.indexOfFirst { it.id == messageId && it.isUser }
+        if (idx < 0) return
+        val oldMsg = current[idx]
+        if (trimmed.isEmpty() && oldMsg.attachments.isEmpty()) return
+        val prior = current.take(idx)
+        activeGenerationJob?.cancel()
+        app.imageGenEngine.cancelGeneration()
+        app.gemmaEngine.cancelCurrentGeneration()
+        app.ttsEngine.stop()
+        app.gemmaEngine.loadConversation(prior)
+        _uiState.update { state ->
+            state.copy(
+                messages = prior,
+                pendingAttachments = oldMsg.attachments,
+                isReasoning = false,
+                isGenerating = false
+            )
+        }
+        sendPrompt(trimmed)
+    }
+
     fun toggleVoiceProfiles(enabled: Boolean) {
+        FossistantApp.voiceProfilesEnabled = enabled
+        FossistantApp.savePreferences(getApplication())
         _uiState.update { it.copy(voiceProfilesEnabled = enabled) }
         if (!enabled) {
             app.ttsEngine.stop()
@@ -1527,6 +1829,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun toggleMemorySmartEviction(enabled: Boolean) {
+        FossistantApp.memorySmartEvictionEnabled = enabled
+        FossistantApp.savePreferences(getApplication())
         _uiState.update { it.copy(memorySmartEvictionEnabled = enabled) }
         if (enabled) {
             releaseGemmaFromRamNow()
@@ -1566,6 +1870,34 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         app.gemmaEngine.limitCompute = enabled
         _uiState.update { it.copy(limitCompute = enabled) }
         org.fossistant.assistant.util.AppLogger.i("AssistantViewModel", "Compute cap: $enabled")
+    }
+
+    fun setGenerationTemperature(temp: Float) {
+        val clamped = temp.coerceIn(0.1f, 1.4f)
+        FossistantApp.generationTemperature = clamped
+        FossistantApp.savePreferences(getApplication())
+        app.gemmaEngine.generationTemperature = clamped
+        _uiState.update { it.copy(generationTemperature = clamped) }
+    }
+
+    fun setMaxContextTokensCap(cap: Int) {
+        FossistantApp.maxContextTokensCap = cap
+        FossistantApp.savePreferences(getApplication())
+        app.gemmaEngine.maxContextTokensCap = cap
+        _uiState.update { it.copy(maxContextTokensCap = cap) }
+    }
+
+    fun setAutoUnloadDelaySec(seconds: Int) {
+        val clamped = seconds.coerceIn(0, 600)
+        FossistantApp.autoUnloadDelaySec = clamped
+        FossistantApp.savePreferences(getApplication())
+        _uiState.update { it.copy(autoUnloadDelaySec = clamped) }
+    }
+
+    fun compressChatContext() {
+        viewModelScope.launch {
+            app.gemmaEngine.compressConversationContext()
+        }
     }
 
     fun toggleVoiceDuplexMode(enabled: Boolean) {
@@ -1610,6 +1942,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun toggleSoundNotifications(enabled: Boolean) {
+        FossistantApp.soundNotificationsEnabled = enabled
+        FossistantApp.savePreferences(getApplication())
         _uiState.update { it.copy(soundNotificationsEnabled = enabled) }
         if (!enabled) {
             app.ttsEngine.stop()
@@ -1692,6 +2026,14 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun addPendingAttachments(items: List<MediaAttachment>) {
+        if (items.isEmpty()) return
+        _uiState.update { it.copy(pendingAttachments = it.pendingAttachments + items) }
+        if (items.any { it.modality == MediaModality.IMAGE || it.modality == MediaModality.VIDEO }) {
+            prewarmVisionEngine()
+        }
+    }
+
     fun attachMediaUri(uri: Uri, explicitModality: MediaModality? = null) {
         val ctx = getApplication<Application>()
         val cr = ctx.contentResolver
@@ -1724,8 +2066,48 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             sizeBytes = sizeBytes
         )
         val lower = fileName.lowercase()
+        val isPdf = mime == "application/pdf" || lower.endsWith(".pdf")
         val needsExtraction = modality == MediaModality.LARGE_TEXT &&
-            (mime == "application/pdf" || lower.endsWith(".pdf") || lower.endsWith(".docx") || mime.contains("wordprocessingml"))
+            (isPdf || lower.endsWith(".docx") || mime.contains("wordprocessingml"))
+        if (modality == MediaModality.IMAGE && uri.scheme == "content") {
+            prewarmVisionEngine()
+            viewModelScope.launch {
+                val persisted = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").takeLast(60).ifEmpty { "image.jpg" }
+                    val dir = File(ctx.filesDir, "attachments").apply { mkdirs() }
+                    val dest = File(dir, "${System.currentTimeMillis()}_$safeName")
+                    runCatching {
+                        cr.openInputStream(uri)?.use { input ->
+                            dest.outputStream().use { out -> input.copyTo(out) }
+                        }
+                        if (dest.exists() && dest.length() > 0L) dest else null
+                    }.getOrNull()
+                }
+                val finalAttachment = if (persisted != null) {
+                    attachment.copy(uriString = Uri.fromFile(persisted).toString(), sizeBytes = persisted.length())
+                } else {
+                    attachment
+                }
+                _uiState.update { it.copy(pendingAttachments = it.pendingAttachments + finalAttachment) }
+            }
+            return
+        }
+        if (modality == MediaModality.AUDIO && !FossistantApp.gemmaVoiceInput) {
+            viewModelScope.launch {
+                val transcript = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val pcm = org.fossistant.assistant.engine.MultimodalChunkProcessor(ctx).decodeAudioUriTo16kMonoPcm(uri)
+                        ?: return@withContext null
+                    app.sttEngine.transcribePcm16(pcm, pcm.size, _uiState.value.selectedLanguage)
+                }?.trim()
+                val enriched = if (!transcript.isNullOrBlank()) {
+                    attachment.copy(extractedTextPreview = transcript)
+                } else {
+                    attachment
+                }
+                _uiState.update { it.copy(pendingAttachments = it.pendingAttachments + enriched) }
+            }
+            return
+        }
         if (!needsExtraction) {
             _uiState.update { it.copy(pendingAttachments = it.pendingAttachments + attachment) }
             if (modality == MediaModality.IMAGE || modality == MediaModality.VIDEO) {
@@ -1734,13 +2116,43 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         // PDFs and Word files are binary: read their text once (same reader as project files).
+        // For scanned/API<35 PDFs with blank extracted text, render first pages to JPEG for vision.
         viewModelScope.launch {
-            val text = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val imported = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 org.fossistant.assistant.features.ProjectFiles.import(ctx, uri)
-            }.map { file -> file.chunks.joinToString("\n\n").take(MAX_DOCUMENT_CHARS) }
-            text.onSuccess { extracted ->
-                _uiState.update { it.copy(pendingAttachments = it.pendingAttachments + attachment.copy(extractedTextPreview = extracted)) }
-            }.onFailure { reportError("Couldn't read $fileName: ${it.message}") }
+            }
+            val extracted = imported.getOrNull()?.chunks?.joinToString("\n\n")?.take(MAX_DOCUMENT_CHARS).orEmpty()
+            if (extracted.isNotBlank()) {
+                _uiState.update {
+                    it.copy(pendingAttachments = it.pendingAttachments + attachment.copy(extractedTextPreview = extracted))
+                }
+                return@launch
+            }
+            if (isPdf) {
+                val pageFiles = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    org.fossistant.assistant.features.ProjectFiles.renderPdfPagesToJpegFiles(ctx, uri)
+                }
+                if (pageFiles.isNotEmpty()) {
+                    val pageAttachments = pageFiles.mapIndexed { idx, file ->
+                        MediaAttachment(
+                            id = UUID.randomUUID().toString(),
+                            uriString = android.net.Uri.fromFile(file).toString(),
+                            fileName = "$fileName (p.${idx + 1})",
+                            modality = MediaModality.IMAGE,
+                            mimeType = "image/jpeg",
+                            sizeBytes = file.length()
+                        )
+                    }
+                    addPendingAttachments(pageAttachments)
+                    return@launch
+                }
+            }
+            val failure = imported.exceptionOrNull()
+            if (failure != null) {
+                reportError("Couldn't read $fileName: ${failure.message}")
+            } else {
+                _uiState.update { it.copy(pendingAttachments = it.pendingAttachments + attachment) }
+            }
         }
     }
 

@@ -1,0 +1,212 @@
+Fossistant - Changes & Additions Since Last Update
+==================================================
+Comparing against previous GitHub update:
+  8c88a66 (2026-11-24) - "Update: faster, leaner Gemma prompt, instant action replies, Gemma voice input"
+Current synced state:
+  2026-12-03 (77 files changed/added, 131 unit tests passing)
+
+
+1. NEW FEATURES & USER-FACING ADDITIONS
+---------------------------------------
+- Full-Conversation Export (PDF & Markdown)
+  * Added ChatExporter.kt to export entire conversations as formatted Markdown (.md via
+    the Android Share Sheet) or printable PDFs directly from the chat drawer menu.
+
+- Rich Markdown Rendering in Assistant Replies
+  * Added MarkdownMessageText.kt with full support for headings, bold/italic/strikethrough,
+    inline code, fenced code blocks with one-tap copy, bullet and numbered lists, interactive
+    checklists (- [ ] / - [x]), blockquotes, clickable links, and horizontally scrollable
+    Markdown tables.
+
+- Offline Notes & Checklists
+  * Added persistent LocalNote storage (FeatureStores.kt, Features.kt) and a dedicated
+    Notes screen in the Tools Hub (FeatureScreens.kt) with search, pinning, checklists, and
+    "Ask in Chat".
+  * Added on-device LLM tools: create_note, read_notes, and append_note
+    (FossistantGemmaToolSet.kt, DeviceAndWebToolExecutor.kt).
+
+- Storage & Downloaded Models Manager
+  * Added StorageManager.kt and an in-app Storage Manager dialog (SettingsDialogs.kt)
+    showing disk usage across Gemma, Whisper, Stable Diffusion models, compiled LiteRT
+    shader cache, voice recordings, generated images, chat attachments, and temporary cache,
+    with one-tap cache cleanup and model removal.
+
+- Live Inference & Context Window Inspector + Advanced Engine Controls
+  * Made the top inference status pill tappable, opening ModelContextInspectorDialog
+    (SettingsDialogs.kt, MainActivity.kt) with live tok/s, active backend (CPU/GPU), context
+    token usage meter, one-tap context compression, and manual model unload.
+  * Added user-configurable generation temperature, max context token cap, and background
+    auto-unload delay (FossistantApp.kt, GemmaLiteRtEngine.kt, AssistantViewModel.kt).
+
+- Home-Screen Widget, App Shortcuts & Direct Share
+  * Redesigned the home-screen widget (AssistantWidgetProvider.kt, widget_assistant.xml,
+    new ic_widget_chat/mic/camera/record icons) with quick-launch buttons for Chat, Voice,
+    Camera Vision, and Voice Memo Recording.
+  * Added static launcher shortcuts (shortcuts.xml: Quick Voice, Temporary Chat, Camera
+    Vision, Record Memo) and dynamic Project shortcuts + Direct Share targets
+    (ProjectShortcutsPublisher.kt).
+  * Upgraded ShareToAssistantActivity.kt to handle multi-file shares (up to 4 files),
+    PDF text extraction and page-image rendering fallback, audio transcription via Whisper,
+    and DOCX/text document imports.
+
+- Voice Recorder Upgrades
+  * Added built-in audio playback (MediaPlayer) with interactive seek scrubber, WAV sharing
+    via FileProvider, and transcript search in the Recorder screen (FeatureScreens.kt,
+    Recorder.kt).
+
+- Theme-Synced Tools Hub & Chat UX Improvements
+  * Synced FeaturesActivity and all Tools Hub screens with the active mood theme and
+    light/dark color mode via LocalFeaturePalette.
+  * Added Home screen quick-start prompt chips, chat pinning, chat renaming, project
+    workspace badges, and updated timestamps in the chat drawer.
+  * Extracted settings dialogs out of MainActivity.kt into a dedicated SettingsDialogs.kt.
+
+- Password-Protected Encrypted Backups
+  * Added optional passphrase encryption to DataBackup.kt using AES-256-GCM with
+    PBKDF2-HMAC-SHA256 (120,000 iterations, FOSSBAK1 header) alongside standard ZIP export
+    and import.
+
+- Resumable Foreground Model Downloads & Onboarding Improvements
+  * Added ModelDownloadService foreground download notifications and Wi-Fi/unmetered-only
+    gating (isOnUnmeteredNetwork, awaitUnmeteredNetwork) in ModelDownloadManager.kt and
+    ResumableFileDownloader.kt.
+  * Added language selection step, notification permission prompt before downloads, and
+    early-dismiss support when reopening onboarding (OnboardingScreen.kt).
+
+- Universal Multimodal Audio & PDF Processing
+  * Added MediaExtractor + MediaCodec decoding (decodeAudioUriTo16kMonoPcm) in
+    MultimodalChunkProcessor.kt to convert arbitrary audio files into 16 kHz mono PCM for
+    Whisper.
+  * Added a pure-Kotlin fallback PDF text extractor in ProjectFiles.kt for Android versions
+    below API 35 alongside the native Android 15 PDF renderer.
+
+
+2. GRAPHICS, ANIMATION & COMPOSE UI EFFICIENCY
+----------------------------------------------
+- Seamless Infinite Cosmic Blob Animation
+  * Refactored BlobRenderer.kt to replace the single 360-degree-wrapped rotation angle with
+    independent Double-backed 2*pi-wrapped layer angles (bubbleAngle, cloudAngle,
+    starOrbitAngle, glassLobeAngle, sweepDeg, ringFlow) and continuous ripple wave phases,
+    eliminating periodic animation jumps/resets.
+  * Removed idle delay(16) vsync beating in CosmicAiBlob.kt and added vsync-locked ~60 Hz
+    pacing in settled idle mode (BlobPhysics.isSettledIdle) on 90/120 Hz displays to cut
+    idle GPU power while switching instantly to full refresh rate during activity.
+
+- Eliminated 30-50 Hz Root Recomposition Storm
+  * Removed high-frequency voiceRmsDb and ttsAudioLevel state updates from AssistantUiState
+    (AssistantViewModel.kt). CosmicAiBlob now polls live microphone RMS and TTS envelope
+    directly inside withFrameNanos via voiceRmsProvider and ttsLevelProvider, eliminating
+    full-screen Compose recompositions while listening or speaking.
+
+- Eliminated Per-Frame Shader & Brush Allocations
+  * Replaced per-frame Brush.linearGradient allocations in AssistOverlayActivity.kt's
+    rotating dock border with a single cached LinearGradient + Matrix.setRotate + Paint.
+  * Remembered static gradient Brush instances in MainActivity.kt (GlowingHamburgerButton
+    and BiomorphicChatBubbleRow).
+
+- Chat Image Thumbnail Caching & EXIF Orientation
+  * Added a bounded in-memory LruCache (up to 16 MB) in ChatImages.kt so scrolling no longer
+    re-decodes thumbnails from disk.
+  * Remembered image.asImageBitmap(), switched opaque JPEGs to RGB_565 (halving thumbnail
+    RAM), and applied JPEG EXIF orientation automatically on decode.
+
+
+3. INFERENCE, VOICE, AUDIO & NATIVE C++ OPTIMIZATIONS
+-----------------------------------------------------
+- Eliminated O(N^2) Per-Token LLM Streaming Overhead
+  * Optimized GemmaLiteRtEngine.kt streaming loop with incremental reasoning-boundary
+    tracking (answerStartIdx), cached reasoning traces, and ~4 Hz (250 ms) throttling for
+    tok/s and speedStatus StateFlows while preserving exact final cleanup.
+  * Coalesced streaming message UI updates in AssistantViewModel.kt to ~20 Hz (50 ms) with
+    immediate flushes on phase/tool/completion/error changes, while keeping parallel
+    sentence-by-sentence TTS immediate.
+
+- Streaming TTS in Live Voice Loops
+  * Added StreamingTtsDispatcher in VoiceLoops.kt so live screen-share and interpreter loops
+    begin speaking on the first sentence/clause instead of waiting for full LLM completion,
+    and improved LiveScreenShareService teardown and microphone permission checks.
+
+- Whisper STT, TTS, Wake Word & Notification Reliability
+  * Improved SNR-aware Whisper hallucination filtering, echo-guard pre-roll suppression, and
+    single-shot silence completion in WhisperMultilingualSttEngine.kt.
+  * Added startup cleanup of orphaned TTS temp WAV files and stabilized voice profile
+    application in FastMultilingualTtsEngine.kt.
+  * Updated VoiceWakeWordService.kt to respect preferred language, screen-on-only mode, and
+    microphone yielding during phone calls/active audio, plus a dedicated high-priority wake
+    activation notification channel (WAKE_LOCK, USE_FULL_SCREEN_INTENT).
+  * Updated AssistantTileService.kt to unlock the device before launching when triggered
+    from the lock screen.
+  * Enhanced FossistantNotificationAndMediaService.kt to parse MessagingStyle EXTRA_MESSAGES
+    so group-chat notifications preserve the actual sender name.
+
+- Native JNI C++ Safety & Performance
+  * Fixed undefined behavior / potential SIGSEGV in whisper_jni.cpp where a failed
+    GetStringUTFChars fallback ("en" literal) could be passed to ReleaseStringUTFChars, and
+    switched PCM conversion from GetShortArrayElements to chunked GetShortArrayRegion.
+  * Added strict width/height/steps bounds validation before size_t casts in sd_jni.cpp and
+    capped default CPU thread count at 4 to avoid E-core barrier stalls on big.LITTLE SoCs.
+  * Updated ImageGenEngine.kt to respect FossistantApp.limitCompute thread limits.
+  * Note: Rebuilding the prebuilt .so libraries via scripts/build-whisper-jni.sh and
+    scripts/build-sd-jni.sh is required to bake the C++ source fixes into the native binaries.
+
+- Release APK Shrinking & ABI Cleanup
+  * Enabled R8 code minification and resource shrinking (isMinifyEnabled = true,
+    isShrinkResources = true) with tested reflection/serialization keep rules
+    (app/proguard-rules.pro) and restricted packaged ABIs to arm64-v8a in app/build.gradle.kts.
+
+
+4. SECURITY, PRIVACY & STABILITY HARDENING
+------------------------------------------
+- Lock-Screen Tool Policy
+  * Added read_notes and append_note to DeviceLock.SENSITIVE_TOOLS (DeviceLock.kt) so
+    private offline notes cannot be read or modified from a locked device.
+
+- Restricted FileProvider Surface
+  * Replaced wildcard root exposures (path=".") in res/xml/file_paths.xml with explicit
+    shareable subdirectories only (camera/, exports/, pdf_pages/, live_frames/, screenshots/,
+    generated_images/, recordings/, attachments/), blocking access to internal chats, memory,
+    connectors, notes, models, and backup staging zips.
+  * Moved cached screenshot attachments in VoiceLoops.kt and AssistantViewModel.kt into
+    cacheDir/screenshots/.
+
+- Android Keystore SecretCipher Hardening
+  * Hardened SecretCipher.kt so transient Keystore errors no longer delete the shared
+    fossistant_secrets_v1 key (only KeyPermanentlyInvalidatedException /
+    UnrecoverableKeyException trigger regeneration) and never silently fall back to writing
+    plaintext tokens on Android.
+  * Updated FossistantApp.kt and ConnectorManager.kt to use encryptOrNull and preserve
+    existing credentials on transient Keystore failures.
+
+- Network & Prompt-Injection Hardening
+  * Updated SharedHttp.isPublicHostnameLabel to reject .lan, .home, and .home.arpa hosts.
+  * Wrapped scraped webpage outputs in DeviceAndWebToolExecutor.kt with explicit
+    untrusted-data framing delimiters to mitigate indirect prompt injection.
+  * Reduced MCP ConnectorManager read timeout from 60 s to 20 s to prevent long synchronous
+    tool stalls.
+
+- Bounded Single-Pass Accessibility Traversal
+  * Refactored FossistantAgentAccessibilityService.kt (dumpCurrentScreenSummary,
+    clickNodeByText, inputTextIntoNode, scrollActiveScreen) from unbounded recursive 3-pass
+    walks to single-pass iterative BFS capped at 600 nodes and depth 32.
+
+- Concurrency, Lifecycle & Storage Stability
+  * Exposed FossistantApp.appScope and replaced unmanaged orphan CoroutineScope(Dispatchers.IO)
+    launches in FossistantVoiceInteractionService.kt, ScheduledTasks.kt (TaskBootReceiver),
+    and FeatureScreens.kt.
+  * Updated TaskRunnerService (ScheduledTasks.kt) to reuse FossistantApp.toolExecutor instead
+    of allocating a fresh DeviceAndWebToolExecutor per alarm.
+  * Updated ChatHistoryStore.kt to coalesce bursty back-to-back saves into a single atomic
+    disk write of the latest snapshot.
+  * Improved Health Connect permission checks (HealthData.kt) and safe theme launcher icon
+    alias switching (AppIconSwitcher.kt).
+
+
+5. TESTS ADDED & EXPANDED
+-------------------------
+- Added AppUpgradesTest.kt (Markdown tables/checklists/strikethrough, ChatExporter,
+  StorageManager formatting, LocalNote store).
+- Added BlobPhysicsContinuityTest.kt (long-horizon wrap continuity for seamless blob looping).
+- Added SecurityAndEfficiencyAuditTest.kt (DeviceLock note rules, SharedHttp LAN labels,
+  SecretCipher behavior, FileProvider root isolation, ChatHistoryStore write coalescing).
+- Expanded AssistantSafetyAndFeaturesTest.kt, DataBackupTest.kt, FeaturesTest.kt, and
+  GemmaToolCallRecoveryTest.kt (131/131 unit tests passing).

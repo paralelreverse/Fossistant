@@ -235,20 +235,30 @@ class WhisperMultilingualSttEngine(
         /** Voiced speech needed to interrupt an answer being written or spoken (shorter = hesitation, aside). */
         internal const val BUSY_MIN_VOICED_MS = 1000L
 
-        /** Whole-transcript phrases Whisper hallucinates on silence, noise, or music. */
-        private val WHISPER_HALLUCINATIONS = setOf(
-            "you", "thank you", "thanks", "thank you for watching", "thanks for watching",
-            "thank you so much for watching", "please subscribe", "subscribe", "bye", "bye bye",
-            "so", "okay okay", "the end", "music", "applause", "silence", "1", "5",
+        /** Unambiguous subtitle/outro hallucinations filtered regardless of loudness/SNR. */
+        private val ALWAYS_HALLUCINATIONS = setOf(
+            "thank you for watching", "thanks for watching",
+            "thank you so much for watching", "please subscribe", "subscribe",
+            "the end", "music", "applause", "silence",
             "napisy stworzone przez społeczność amara.org", "untertitel der amara.org-community",
-            "sous-titres réalisés para la communauté d'amara.org", "subtítulos realizados por la comunidad de amara.org",
+            "sous-titres réalisés pour la communauté d'amara.org",
+            "sous-titres réalisés para la communauté d'amara.org",
+            "subtítulos realizados por la comunidad de amara.org",
             "ご視聴ありがとうございました"
         )
 
-        fun isWhisperHallucination(text: String): Boolean {
+        /** Short conversational phrases Whisper only hallucinates on silence/low-SNR noise. */
+        private val LOW_SNR_HALLUCINATIONS = setOf(
+            "you", "thank you", "thanks", "bye", "bye bye", "so", "okay okay", "1", "5"
+        )
+
+        fun isWhisperHallucination(text: String, snrDb: Float = 0f): Boolean {
             val normalized = text.trim().lowercase().trimEnd('.', '!', '?', '…', ' ').trim()
             if (normalized.isEmpty()) return true
-            if (normalized in WHISPER_HALLUCINATIONS) return true
+            if (normalized in ALWAYS_HALLUCINATIONS) return true
+            if (normalized in LOW_SNR_HALLUCINATIONS) {
+                return snrDb < 14f
+            }
             // Repeated single token ("you you you you") is a classic silence hallucination.
             val words = normalized.split(MULTI_SPACE_REGEX)
             return words.size >= 3 && words.toSet().size == 1
@@ -755,7 +765,7 @@ class WhisperMultilingualSttEngine(
             consecutiveSpeechFrames = 0
         }
 
-        fun processFrame(pcm: ShortArray, length: Int): VadResult {
+        fun processFrame(pcm: ShortArray, length: Int, adaptNoiseFloor: Boolean = true): VadResult {
             if (length <= 0) return VadResult(isVoice = false, rmsDb = 0f, filteredRmsDb = 0f, zcr = 0, pitchPeriodicity = 0f)
 
             var sumRawSquares = 0.0
@@ -837,7 +847,9 @@ class WhisperMultilingualSttEngine(
                 consecutiveSpeechFrames++
             } else {
                 consecutiveSpeechFrames = maxOf(0, consecutiveSpeechFrames - 1)
-                ambientNoiseFloorDb = 0.96f * ambientNoiseFloorDb + 0.04f * filteredRmsDb.coerceIn(20f, 75f)
+                if (adaptNoiseFloor) {
+                    ambientNoiseFloorDb = 0.96f * ambientNoiseFloorDb + 0.04f * filteredRmsDb.coerceIn(20f, 75f)
+                }
             }
 
             val isConfirmedVoice = consecutiveSpeechFrames >= 2
@@ -1072,7 +1084,7 @@ class WhisperMultilingualSttEngine(
                     val echoGuard = isEchoGuardActiveProvider?.invoke() ?: ttsPlaying
 
                     val aecResult = softwareAec.processFrame(pcmBuffer, readCount, ttsPlaying && !isHeadset)
-                    val vadResult = vad.processFrame(pcmBuffer, readCount)
+                    val vadResult = vad.processFrame(pcmBuffer, readCount, adaptNoiseFloor = !ttsPlaying)
                     _currentRmsDb.value = vadResult.rmsDb
                     _normalizedAudioLevel.value = ((vadResult.filteredRmsDb - 26f) / 48f).coerceIn(0f, 1f)
 
@@ -1204,6 +1216,7 @@ class WhisperMultilingualSttEngine(
                                             sessionId = sessionId,
                                             voicedMs = voicedMs,
                                             samples = samplesToDecode!!,
+                                            continuous = continuous,
                                             interruptAlreadySent = interruptAlreadySent,
                                             wasDucked = wasDucked,
                                             onPartial = onPartial,
@@ -1220,7 +1233,9 @@ class WhisperMultilingualSttEngine(
                                     handleTranscript(
                                         sessionId = sessionId,
                                         voicedMs = voicedMs,
+                                        snrDb = snrDb,
                                         rawTranscript = transcript,
+                                        continuous = continuous,
                                         startedDuringEcho = startedDuringEcho,
                                         interruptAlreadySent = interruptAlreadySent,
                                         wasDucked = wasDucked,
@@ -1231,11 +1246,19 @@ class WhisperMultilingualSttEngine(
                                 if (!continuous) break
                             } else {
                                 if (wasDucked) onBargeInCleared?.invoke()
+                                if (!continuous && voicedMs >= MIN_UTTERANCE_VOICED_MS) {
+                                    withContext(Dispatchers.Main) {
+                                        if (isCurrentSession(sessionId)) onFinalResult("")
+                                    }
+                                    break
+                                }
                                 deliverStatus(if (sendAudio) "Listening..." else "Listening with Whisper...")
                             }
                         }
                     } else {
-                        pushPreRoll(pcmBuffer, readCount)
+                        if (!ttsPlaying && !echoGuard) {
+                            pushPreRoll(pcmBuffer, readCount)
+                        }
 
                         // False alarm (cough, breath, echo burst): restore TTS volume.
                         if (isCurrentlyDucked && now - lastVoiceCandidateMs > 400L) {
@@ -1343,6 +1366,7 @@ class WhisperMultilingualSttEngine(
         sessionId: Long,
         voicedMs: Long,
         samples: ShortArray,
+        continuous: Boolean = true,
         interruptAlreadySent: Boolean,
         wasDucked: Boolean,
         onPartial: (String) -> Unit,
@@ -1353,15 +1377,26 @@ class WhisperMultilingualSttEngine(
             if (wasDucked) onBargeInCleared?.invoke()
             withContext(Dispatchers.Main) {
                 if (isCurrentSession(sessionId)) {
-                    _livePartial.value = "Listening..."
-                    onPartial("Listening...")
+                    if (!continuous) {
+                        onFinalResult("")
+                    } else {
+                        _livePartial.value = "Listening..."
+                        onPartial("Listening...")
+                    }
                 }
             }
             return
         }
         val clip = runCatching { saveVoiceClip(samples) }
             .onFailure { org.fossistant.assistant.util.AppLogger.w("WhisperEngine", "Couldn't save the voice clip: ${it.message}") }
-            .getOrNull() ?: return
+            .getOrNull() ?: run {
+            if (!continuous) {
+                withContext(Dispatchers.Main) {
+                    if (isCurrentSession(sessionId)) onFinalResult("")
+                }
+            }
+            return
+        }
         val ttsPlayingNow = isTtsSpeakingProvider?.invoke() ?: false
         withContext(Dispatchers.Main) {
             if (!isCurrentSession(sessionId)) return@withContext
@@ -1401,7 +1436,9 @@ class WhisperMultilingualSttEngine(
     private suspend fun handleTranscript(
         sessionId: Long,
         voicedMs: Long,
+        snrDb: Float = 0f,
         rawTranscript: String,
+        continuous: Boolean = true,
         startedDuringEcho: Boolean,
         interruptAlreadySent: Boolean,
         wasDucked: Boolean,
@@ -1409,15 +1446,19 @@ class WhisperMultilingualSttEngine(
         onFinalResult: (String) -> Unit
     ) {
         val cleaned = cleanWhisperArtifacts(rawTranscript)
-        val finalTranscript = if (isWhisperHallucination(cleaned)) "" else cleaned
+        val finalTranscript = if (isWhisperHallucination(cleaned, snrDb)) "" else cleaned
 
         suspend fun dropAndResume(reason: String?) {
             if (reason != null) org.fossistant.assistant.util.AppLogger.i("WhisperEngine", reason)
             if (wasDucked && !interruptAlreadySent) onBargeInCleared?.invoke()
             withContext(Dispatchers.Main) {
                 if (isCurrentSession(sessionId)) {
-                    _livePartial.value = "Listening with Whisper..."
-                    onPartial("Listening with Whisper...")
+                    if (!continuous) {
+                        onFinalResult("")
+                    } else {
+                        _livePartial.value = "Listening with Whisper..."
+                        onPartial("Listening with Whisper...")
+                    }
                 }
             }
         }

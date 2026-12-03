@@ -85,11 +85,23 @@ fun CameraLiveViewfinder(
 
     val controller = remember { Camera2PreviewController(context) { err -> cameraError = err } }
 
-    DisposableEffect(useFrontCamera) {
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, useFrontCamera) {
         textureViewRef?.let { tv ->
             controller.startCamera(tv, useFrontCamera)
         }
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> controller.stopCamera()
+                androidx.lifecycle.Lifecycle.Event.ON_START -> textureViewRef?.let { tv ->
+                    controller.startCamera(tv, useFrontCamera)
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             controller.stopCamera()
         }
     }
@@ -323,6 +335,8 @@ private class Camera2PreviewController(
 ) {
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
+    private var previewSurface: Surface? = null
+    @Volatile private var stopped: Boolean = false
     private var backgroundThread: HandlerThread? = null
     private var backgroundHandler: Handler? = null
 
@@ -347,6 +361,7 @@ private class Camera2PreviewController(
     @SuppressLint("MissingPermission")
     fun startCamera(textureView: TextureView, preferFront: Boolean) {
         stopCamera()
+        stopped = false
         val surfaceTexture = textureView.surfaceTexture ?: return
         startBackgroundThread()
 
@@ -368,26 +383,34 @@ private class Camera2PreviewController(
             }
 
             surfaceTexture.setDefaultBufferSize(640, 480)
-            val previewSurface = Surface(surfaceTexture)
+            val surface = Surface(surfaceTexture)
+            previewSurface = surface
 
             manager.openCamera(
                 cameraId,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
+                        if (stopped) {
+                            runCatching { camera.close() }
+                            return
+                        }
                         cameraDevice = camera
                         runCatching {
                             val reqBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-                            reqBuilder.addTarget(previewSurface)
+                            reqBuilder.addTarget(surface)
                             reqBuilder.set(
                                 CaptureRequest.CONTROL_AF_MODE,
                                 CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                             )
                             @Suppress("DEPRECATION")
                             camera.createCaptureSession(
-                                listOf(previewSurface),
+                                listOf(surface),
                                 object : CameraCaptureSession.StateCallback() {
                                     override fun onConfigured(session: CameraCaptureSession) {
-                                        if (cameraDevice == null) return
+                                        if (cameraDevice == null || stopped) {
+                                            runCatching { session.close() }
+                                            return
+                                        }
                                         captureSession = session
                                         runCatching {
                                             session.setRepeatingRequest(
@@ -428,10 +451,13 @@ private class Camera2PreviewController(
     }
 
     fun stopCamera() {
+        stopped = true
         runCatching { captureSession?.close() }
         captureSession = null
         runCatching { cameraDevice?.close() }
         cameraDevice = null
+        runCatching { previewSurface?.release() }
+        previewSurface = null
         stopBackgroundThread()
     }
 

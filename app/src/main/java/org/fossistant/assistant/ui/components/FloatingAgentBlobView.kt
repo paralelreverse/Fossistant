@@ -117,9 +117,12 @@ class FloatingAgentBlobView(
                 if (hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
                     isDragging = true
                     if (params != null && wm != null) {
+                        val metrics = resources.displayMetrics
+                        val maxX = (metrics.widthPixels - width.coerceAtLeast(1)).coerceAtLeast(0)
+                        val maxY = (metrics.heightPixels - height.coerceAtLeast(1)).coerceAtLeast(0)
                         // Gravity is TOP or END. For END gravity, moving right decreases x, left increases x.
-                        params.x = (initialX - dx).toInt().coerceAtLeast(0)
-                        params.y = (initialY + dy).toInt().coerceAtLeast(0)
+                        params.x = (initialX - dx).toInt().coerceIn(0, maxX)
+                        params.y = (initialY + dy).toInt().coerceIn(0, maxY)
                         try {
                             wm.updateViewLayout(this, params)
                         } catch (_: Exception) {}
@@ -137,6 +140,10 @@ class FloatingAgentBlobView(
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    init {
+        contentDescription = "Fossistant active, tap to stop"
     }
 
     override fun performClick(): Boolean {

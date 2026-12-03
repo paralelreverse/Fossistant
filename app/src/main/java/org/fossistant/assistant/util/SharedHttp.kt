@@ -53,7 +53,10 @@ object SharedHttp {
         return cleanHost != "localhost" &&
             !cleanHost.endsWith(".localhost") &&
             !cleanHost.endsWith(".local") &&
-            !cleanHost.endsWith(".internal")
+            !cleanHost.endsWith(".internal") &&
+            !cleanHost.endsWith(".lan") &&
+            !cleanHost.endsWith(".home") &&
+            !cleanHost.endsWith(".home.arpa")
     }
 
     fun isPrivateOrLocalAddress(addr: InetAddress): Boolean {

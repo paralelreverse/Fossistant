@@ -55,15 +55,32 @@ class RecordingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             job?.cancel()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
             return START_NOT_STICKY
         }
-        if (job?.isActive == true) return START_NOT_STICKY
-        startInForeground()
-        job = scope.launch { record() }
+        if (!startInForeground()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (job?.isActive != true) {
+            job = scope.launch { record() }
+        }
         return START_NOT_STICKY
     }
 
-    private fun startInForeground() {
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        job?.cancel()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
+    private fun startInForeground(): Boolean {
         val manager = getSystemService(NotificationManager::class.java)
         manager?.createNotificationChannel(NotificationChannel(CHANNEL, "Recording", NotificationManager.IMPORTANCE_LOW))
         val stop = PendingIntent.getService(
@@ -77,10 +94,15 @@ class RecordingService : Service() {
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())
             .build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -189,7 +211,12 @@ class RecordingService : Service() {
         val state: StateFlow<State> = _state.asStateFlow()
 
         fun start(context: Context) {
-            context.startForegroundService(Intent(context, RecordingService::class.java))
+            if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                return
+            }
+            runCatching {
+                context.startForegroundService(Intent(context, RecordingService::class.java))
+            }
         }
 
         fun stop(context: Context) {

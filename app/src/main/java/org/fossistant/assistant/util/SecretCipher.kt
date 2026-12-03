@@ -1,9 +1,11 @@
 package org.fossistant.assistant.util
 
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.security.UnrecoverableKeyException
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -30,25 +32,61 @@ object SecretCipher {
 
     fun isEncrypted(value: String): Boolean = value.startsWith(PREFIX)
 
-    fun encrypt(plaintext: String): String {
+    private fun hasAndroidKeyStore(): Boolean =
+        java.security.Security.getProvider(KEYSTORE_PROVIDER) != null
+
+    /**
+     * Encrypts [plaintext] using Android Keystore, returning `null` if Android Keystore is present
+     * but encryption fails (never silently falling back to plaintext or deleting the shared key on
+     * transient Keystore failures).
+     */
+    fun encryptOrNull(plaintext: String): String? {
         if (plaintext.isBlank() || isEncrypted(plaintext)) return plaintext
+        if (!hasAndroidKeyStore()) return plaintext
         return synchronized(lock) {
             runCatching {
-                val key = getOrCreateKey() ?: return@synchronized plaintext
-                val iv = ByteArray(IV_LENGTH_BYTES).also { SecureRandom().nextBytes(it) }
-                val cipher = Cipher.getInstance(TRANSFORMATION)
-                cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
-                val encrypted = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
-                val enc = Base64.getEncoder()
-                "$PREFIX${enc.encodeToString(iv)}:${enc.encodeToString(encrypted)}"
-            }.getOrElse {
-                plaintext
+                val key = getOrCreateKey() ?: return@synchronized null
+                encryptWithKey(key, plaintext)
+            }.recoverCatching { firstErr ->
+                if (firstErr is KeyPermanentlyInvalidatedException || firstErr is UnrecoverableKeyException) {
+                    AppLogger.w("SecretCipher", "Key permanently invalidated; regenerating (${firstErr::class.simpleName})")
+                    runCatching {
+                        KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null); deleteEntry(KEY_ALIAS) }
+                    }
+                    val fresh = getOrCreateKey() ?: return@synchronized null
+                    encryptWithKey(fresh, plaintext)
+                } else {
+                    // Transient Keystore failure: retry once WITHOUT deleting the shared key
+                    // (deleting it would permanently break every other encrypted secret).
+                    AppLogger.w("SecretCipher", "Transient encrypt error; retrying without key reset (${firstErr::class.simpleName})")
+                    val key = getOrCreateKey() ?: return@synchronized null
+                    encryptWithKey(key, plaintext)
+                }
+            }.getOrElse { err ->
+                AppLogger.w("SecretCipher", "Failed to encrypt secret; refusing plaintext fallback (${err::class.simpleName})")
+                null
             }
         }
     }
 
+    /**
+     * Encrypts [plaintext] or returns `""` (fail-closed) when Android Keystore encryption fails.
+     * Prefer [encryptOrNull] when callers should preserve an existing stored value on transient failure.
+     */
+    fun encrypt(plaintext: String): String = encryptOrNull(plaintext) ?: ""
+
+    private fun encryptWithKey(key: SecretKey, plaintext: String): String {
+        val iv = ByteArray(IV_LENGTH_BYTES).also { SecureRandom().nextBytes(it) }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
+        val encrypted = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        val enc = Base64.getEncoder()
+        return "$PREFIX${enc.encodeToString(iv)}:${enc.encodeToString(encrypted)}"
+    }
+
     fun decrypt(stored: String): String {
         if (stored.isBlank() || !isEncrypted(stored)) return stored
+        if (!hasAndroidKeyStore()) return ""
         return synchronized(lock) {
             runCatching {
                 val payload = stored.removePrefix(PREFIX)

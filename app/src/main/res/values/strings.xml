@@ -6,6 +6,15 @@
     <string name="widget_description">Opens the voice assistant</string>
     <string name="tile_label">Fossistant</string>
     <string name="share_label">Ask Fossistant</string>
+    <string name="shortcut_voice_short">Voice</string>
+    <string name="shortcut_voice_long">Start voice assistant</string>
+    <string name="shortcut_temp_short">Private chat</string>
+    <string name="shortcut_temp_long">New temporary chat</string>
+    <string name="shortcut_camera_short">Camera</string>
+    <string name="shortcut_camera_long">Ask with live camera</string>
+    <string name="shortcut_record_short">Record memo</string>
+    <string name="shortcut_record_long">Record voice memo</string>
+    <string name="share_project_category">Add to project</string>
     <string name="agent_accessibility_description">Allows Fossistant to execute on-device agent tasks, read screen context, click buttons, and automate apps locally.</string>
 
     <style name="Theme.Fossistant.Overlay" parent="@android:style/Theme.DeviceDefault.NoActionBar">

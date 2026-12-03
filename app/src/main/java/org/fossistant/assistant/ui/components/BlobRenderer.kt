@@ -12,11 +12,42 @@ import android.graphics.SweepGradient
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.exp
-import kotlin.math.floor
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
+
+private const val TWO_PI = 2.0 * PI
+private const val DEG_RAD = PI / 180.0
+internal const val BLOB_RING_COUNT = 7
+
+internal fun wrapPositive(value: Double, period: Double): Double {
+    var r = value % period
+    if (r < 0.0) r += period
+    if (r >= period || r == 0.0) return 0.0
+    return r
+}
+
+internal fun wrapTwoPi(rad: Double): Double = wrapPositive(rad, TWO_PI)
+
+internal fun wrapUnit(v: Double): Double = wrapPositive(v, 1.0)
+
+internal fun wrap360(deg: Double): Double = wrapPositive(deg, 360.0)
+
+private fun organicWaveWithPhases(t: Float, p1: Float, p2: Float, p3: Float, lobes: Int): Float =
+    sin(t * lobes + p1) + 0.55f * cos(t * (lobes + 2) + p2) + 0.35f * sin(t * 2f + p3)
+
+internal fun organicWave(t: Float, phase: Double, lobes: Int): Float =
+    organicWaveWithPhases(
+        t = t,
+        p1 = wrapTwoPi(phase).toFloat(),
+        p2 = wrapTwoPi(-phase * 1.3).toFloat(),
+        p3 = wrapTwoPi(phase * 0.7).toFloat(),
+        lobes = lobes
+    )
+
+internal fun rippleWavePhase(morphPhase: Double, ringPos: Float, ringCount: Int = BLOB_RING_COUNT): Double =
+    morphPhase * 0.9 + ringPos.toDouble() * (ringCount * 0.25)
 
 /** The four theme colors the blob is painted with (ARGB ints). */
 data class BlobPalette(val primary: Int, val secondary: Int, val tertiary: Int, val core: Int)
@@ -42,21 +73,42 @@ class BlobPhysics {
     @Volatile var reducedMotion: Boolean = false
 
     // Outputs read by the renderer
-    var time = 0f; private set
+    var time = 0.0; private set
     var audio = 0f; private set
     var scale = 1f; private set
-    var rotationDeg = 0f; private set
-    var morphPhase = 0f; private set
+    var bubbleAngle = 0f; private set
+    var cloudAngle = 0f; private set
+    var starOrbitAngle = 0f; private set
+    var glassLobeAngle = 0f; private set
+    var sweepDeg = 0f; private set
+    var morphPhase = 0.0; private set
     var distortion = 0.10f; private set
     var ringFlow = 0f; private set
     var ringWeight = 0f; private set
     var reasoningWeight = 0f; private set
     var talkingWeight = 0f; private set
 
+    private var bubbleAngleRad = 0.0
+    private var cloudAngleRad = 0.0
+    private var starOrbitAngleRad = 0.0
+    private var glassLobeAngleRad = 0.0
+    private var sweepDegAcc = 0.0
+    private var ringFlowAcc = 0.0
+
     private var idleWeight = 1f
     private var angularVelocity = 14f
     private var ringDirection = 1f
     private var typingImpulse = 0f
+
+    /** True when the blob is fully settled in calm IDLE motion (safe to pace to 60Hz on 120Hz displays). */
+    val isSettledIdle: Boolean
+        get() = state == BlobActivityState.IDLE &&
+            !showRings &&
+            !reducedMotion &&
+            typingImpulse < 0.005f &&
+            ringWeight < 0.01f &&
+            reasoningWeight < 0.01f &&
+            talkingWeight < 0.01f
 
     /** A short swell when the user types a character. */
     fun kickTyping() {
@@ -65,8 +117,10 @@ class BlobPhysics {
 
     fun step(rawDt: Float) {
         val dt = rawDt.coerceIn(0.001f, 0.05f)
+        val dtD = dt.toDouble()
         val motion = if (reducedMotion) 0.3f else 1f
-        time += dt
+        val motionD = motion.toDouble()
+        time += dtD
 
         val talking = state == BlobActivityState.USER_TALKING || state == BlobActivityState.AI_TALKING
         typingImpulse = (typingImpulse - dt * 2.5f).coerceAtLeast(0f)
@@ -75,7 +129,7 @@ class BlobPhysics {
         val target = when (state) {
             BlobActivityState.USER_TALKING -> maxOf(micLevel, typingImpulse)
             // TTS level can be missing on some voices: fall back to a gentle speaking cadence.
-            BlobActivityState.AI_TALKING -> if (ttsLevel > 0.03f) ttsLevel else 0.28f + 0.12f * sin(time * 7.3f)
+            BlobActivityState.AI_TALKING -> if (ttsLevel > 0.03f) ttsLevel else 0.28f + 0.12f * sin(wrapTwoPi(time * 7.3).toFloat())
             else -> 0f
         }.coerceIn(0f, 1f)
         audio = approach(audio, target, if (target > audio) 22f else 7f, dt)
@@ -91,7 +145,18 @@ class BlobPhysics {
             else -> 0f
         }
         angularVelocity = approach(angularVelocity, targetVelocity, 3.5f, dt)
-        rotationDeg = (rotationDeg + angularVelocity * dt * motion) % 360f
+        val rotStepRad = angularVelocity.toDouble() * DEG_RAD * dtD * motionD
+        // Integrate each layer in its own 2π accumulator so fractional speed ratios never snap on wrap.
+        bubbleAngleRad = wrapTwoPi(bubbleAngleRad + rotStepRad * 0.6)
+        bubbleAngle = bubbleAngleRad.toFloat()
+        cloudAngleRad = wrapTwoPi(cloudAngleRad + rotStepRad * 0.5 + dtD * 0.12 * motionD)
+        cloudAngle = cloudAngleRad.toFloat()
+        starOrbitAngleRad = wrapTwoPi(starOrbitAngleRad + rotStepRad * 0.35)
+        starOrbitAngle = starOrbitAngleRad.toFloat()
+        glassLobeAngleRad = wrapTwoPi(glassLobeAngleRad - rotStepRad * 0.45)
+        glassLobeAngle = glassLobeAngleRad.toFloat()
+        sweepDegAcc = wrap360(sweepDegAcc + 220.0 * dtD * motionD)
+        sweepDeg = sweepDegAcc.toFloat()
 
         val targetDistortion = when (state) {
             BlobActivityState.IDLE -> 0.095f
@@ -105,13 +170,14 @@ class BlobPhysics {
             BlobActivityState.AI_REASONING -> 0.35f
             else -> 0.75f + 2.4f * audio
         }
-        morphPhase += dt * morphSpeed * motion
+        morphPhase += dtD * morphSpeed.toDouble() * motionD
 
         ringDirection = approach(ringDirection, if (state == BlobActivityState.USER_TALKING) -1f else 1f, 3f, dt)
-        ringFlow += dt * (0.18f + 0.85f * audio) * ringDirection * motion
+        ringFlowAcc = wrapUnit(ringFlowAcc + dtD * (0.18 + 0.85 * audio) * ringDirection * motionD)
+        ringFlow = ringFlowAcc.toFloat()
 
-        val breath = sin(time * 1.5f) * 0.045f * motion
-        val swell = audio * 0.2f + 0.035f * sin(morphPhase * 3.1f) * audio
+        val breath = sin(wrapTwoPi(time * 1.5).toFloat()) * 0.045f * motion
+        val swell = audio * 0.2f + 0.035f * sin(wrapTwoPi(morphPhase * 3.1).toFloat()) * audio
         scale = (1f + idleWeight * breath + talkingWeight * swell + typingImpulse * 0.08f).coerceIn(0.9f, 1.3f)
     }
 
@@ -192,7 +258,6 @@ class BlobRenderer {
         val cy = height / 2f
         val half = min(width, height) / 2f
         val r = half * 2f * baseRatio * ph.scale
-        val rot = ph.rotationDeg * DEG
         val audio = ph.audio
         val hairline = (density * 1.1f).coerceAtLeast(1f)
 
@@ -207,44 +272,44 @@ class BlobRenderer {
             val outer = maxOf(inner * 1.05f, half * 0.97f)
             stroke.shader = null
             stroke.strokeWidth = hairline * (1f + 0.6f * audio)
-            val flow = ph.ringFlow - floor(ph.ringFlow)
+            val flow = ph.ringFlow
             for (i in 0 until RINGS) {
                 val pos = (i + flow) / RINGS
                 val ringR = inner + (outer - inner) * pos
                 val fadeIn = (pos / 0.12f).coerceAtMost(1f)
                 val strength = ph.ringWeight * fadeIn * (1f - pos).pow(1.4f) * (0.45f + 0.55f * audio)
                 stroke.color = alpha(mix(palette!!.secondary, palette!!.primary, pos), (strength * 240).toInt())
-                // Neighbouring rings share nearly the same wave, so they stay parallel instead of crossing.
-                organicPath(cx, cy, ringR, ph.morphPhase * 0.9f + i * 0.25f, 5, 0.012f + 0.035f * audio)
+                // Wave phase tracks continuous `pos` so rings never snap when `ringFlow` wraps.
+                organicPath(cx, cy, ringR, rippleWavePhase(ph.morphPhase, pos, RINGS), 5, 0.012f + 0.035f * audio)
                 canvas.drawPath(path, stroke)
             }
         }
 
         // 3. Translucent jelly bubbles behind the body
         for (i in 0 until 3) {
-            val angle = rot * 0.6f + i * (2f * PI.toFloat() / 3f) + 0.4f
+            val angle = ph.bubbleAngle + i * (2f * PI.toFloat() / 3f) + 0.4f
             val lx = cx + cos(angle) * r * 0.3f
             val ly = cy + sin(angle) * r * 0.3f
             val lr = r * (0.72f - 0.04f * i)
-            organicPath(lx, ly, lr, ph.morphPhase + i * 2.1f, 3, ph.distortion)
+            organicPath(lx, ly, lr, ph.morphPhase + i * 2.1, 3, ph.distortion)
             drawShadedPath(canvas, bubbleShader, lx, ly, lr * 1.12f, 215)
         }
 
         // 4. Body: dark nebula with drifting clouds, stars and a bright edge
-        organicPath(cx, cy, r, ph.morphPhase * 0.85f + 0.6f, 3, ph.distortion * 0.8f)
+        organicPath(cx, cy, r, ph.morphPhase * 0.85 + 0.6, 3, ph.distortion * 0.8f)
         drawShadedPath(canvas, coreShader, cx, cy, r * 1.08f, 235)
         canvas.save()
         canvas.clipPath(path)
-        val drift = rot * 0.5f + ph.time * 0.12f
+        val drift = ph.cloudAngle
         drawShaded(canvas, cloudA, cx + cos(drift) * r * 0.32f, cy + sin(drift) * r * 0.22f + r * 0.18f, r * 0.75f, 255)
         drawShaded(canvas, cloudB, cx + cos(drift + 2.4f) * r * 0.38f, cy + sin(drift + 2.4f) * r * 0.3f - r * 0.1f, r * 0.7f, 230)
         drawShaded(canvas, cloudC, cx + cos(drift + 4.3f) * r * 0.3f, cy + sin(drift + 4.3f) * r * 0.35f, r * 0.55f, 200)
         fill.shader = null
         val starScale = (half / 110f).coerceIn(0.35f, 2.2f) * density.coerceAtMost(3f) / 2.6f
         for (i in 0 until STARS) {
-            val a = starAngle[i] + rot * 0.35f
+            val a = starAngle[i] + ph.starOrbitAngle
             val sr = starRadius[i] * r
-            val twinkle = 0.5f + 0.5f * sin(ph.time * (1.1f + (i % 5) * 0.25f) + starPhase[i])
+            val twinkle = 0.5f + 0.5f * sin(wrapTwoPi(ph.time * (1.1 + (i % 5) * 0.25) + starPhase[i]).toFloat())
             fill.color = alpha(starColors[i % 4], (60 + 195 * twinkle * twinkle).toInt())
             canvas.drawCircle(cx + cos(a) * sr, cy + sin(a) * sr, (if (i % 6 == 0) 1.5f else 0.8f) * starScale * (0.8f + 0.4f * twinkle), fill)
         }
@@ -259,11 +324,11 @@ class BlobRenderer {
         // 5. Glass lobes on top (screen-blended, so they brighten what's under them)
         fill.blendMode = BlendMode.SCREEN
         for (i in 0 until 2) {
-            val angle = -rot * 0.45f + i * PI.toFloat() + 0.9f
+            val angle = ph.glassLobeAngle + i * PI.toFloat() + 0.9f
             val lx = cx + cos(angle) * r * 0.24f
             val ly = cy + sin(angle) * r * 0.2f
             val lr = r * (0.6f - 0.08f * i)
-            organicPath(lx, ly, lr, ph.morphPhase * 1.1f + 3.3f + i * 1.9f, 3, ph.distortion * 1.4f)
+            organicPath(lx, ly, lr, ph.morphPhase * 1.1 + 3.3 + i * 1.9, 3, ph.distortion * 1.4f)
             drawShadedPath(canvas, bubbleShader, lx, ly, lr * 1.12f, 130)
             stroke.color = alpha(Color.WHITE, 45)
             canvas.drawPath(path, stroke)
@@ -277,8 +342,8 @@ class BlobRenderer {
 
         // 7. Thinking: a light sweeps around the rim
         if (ph.reasoningWeight > 0.01f) {
-            organicPath(cx, cy, r * 1.03f, ph.morphPhase * 0.85f + 0.6f, 3, ph.distortion * 0.8f)
-            matrix.setRotate(ph.time * 220f)
+            organicPath(cx, cy, r * 1.03f, ph.morphPhase * 0.85 + 0.6, 3, ph.distortion * 0.8f)
+            matrix.setRotate(ph.sweepDeg)
             matrix.postTranslate(cx, cy)
             sweepShader.setLocalMatrix(matrix)
             stroke.shader = sweepShader
@@ -308,11 +373,14 @@ class BlobRenderer {
     }
 
     /** Fills [path] with a smooth closed organic outline (harmonic radius, Catmull-Rom curves). */
-    private fun organicPath(cx: Float, cy: Float, radius: Float, phase: Float, lobes: Int, distortion: Float) {
+    private fun organicPath(cx: Float, cy: Float, radius: Float, phase: Double, lobes: Int, distortion: Float) {
         val step = 2f * PI.toFloat() / POINTS
+        val p1 = wrapTwoPi(phase).toFloat()
+        val p2 = wrapTwoPi(-phase * 1.3).toFloat()
+        val p3 = wrapTwoPi(phase * 0.7).toFloat()
         for (i in 0 until POINTS) {
             val t = i * step
-            val wave = sin(t * lobes + phase) + 0.55f * cos(t * (lobes + 2) - phase * 1.3f) + 0.35f * sin(t * 2f + phase * 0.7f)
+            val wave = organicWaveWithPhases(t, p1, p2, p3, lobes)
             val rr = radius * (1f + distortion * wave)
             px[i] = cx + cos(t) * rr
             py[i] = cy + sin(t) * rr
@@ -334,9 +402,8 @@ class BlobRenderer {
 
     private companion object {
         const val POINTS = 24
-        const val RINGS = 7
+        const val RINGS = BLOB_RING_COUNT
         const val STARS = 34
-        const val DEG = (PI / 180.0).toFloat()
 
         fun radial(colors: IntArray, stops: FloatArray): Shader = RadialGradient(0f, 0f, 1f, colors, stops, Shader.TileMode.CLAMP)
 

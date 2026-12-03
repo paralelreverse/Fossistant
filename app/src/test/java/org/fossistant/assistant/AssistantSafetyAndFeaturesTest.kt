@@ -485,4 +485,133 @@ class AssistantSafetyAndFeaturesTest {
         assertEquals("Final answer.", parsed.visibleAnswer)
         assertFalse(parsed.isStillThinking)
     }
+
+    @Test
+    fun `calendar event parses time separately from clean title`() = runTest {
+        val now = java.util.Calendar.getInstance().apply {
+            set(2026, java.util.Calendar.NOVEMBER, 20, 10, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val expectedTomorrow9am = java.util.Calendar.getInstance().apply {
+            set(2026, java.util.Calendar.NOVEMBER, 21, 9, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        assertEquals(
+            expectedTomorrow9am,
+            org.fossistant.assistant.tools.AppShortcutsAndAssistantApiBridge.parseEventStartMs("tomorrow 9am", now)
+        )
+
+        val result = toolExecutor.execute(
+            ToolCallRequest(
+                toolName = "create_calendar_event",
+                arguments = mapOf("title" to "Team Sync", "time" to "tomorrow 9am")
+            )
+        )
+        assertTrue(result.success)
+        assertTrue(result.summary.contains("Team Sync"))
+        assertFalse(result.summary.contains("Team Sync at"))
+    }
+
+    @Test
+    fun `weather formatting respects metric and imperial locales`() {
+        assertTrue(org.fossistant.assistant.tools.usesImperialWeatherUnits(java.util.Locale.US))
+        assertFalse(org.fossistant.assistant.tools.usesImperialWeatherUnits(java.util.Locale.FRANCE))
+
+        val usSummary = org.fossistant.assistant.tools.weatherSentence(
+            place = "Seattle",
+            condition = "clear sky",
+            tempC = 20.0,
+            humidityPercent = 50,
+            windKmh = 16.0934,
+            useImperial = true
+        )
+        assertEquals(
+            "Weather in Seattle: clear sky, 68 degrees Fahrenheit, humidity 50 percent, wind 10 miles per hour.",
+            usSummary
+        )
+    }
+
+    @Test
+    fun `home assistant refuses bearer token over unencrypted public http`() = runTest {
+        val client = HomeAssistantClient(
+            baseUrlProvider = { "http://ha.example.com" },
+            tokenProvider = { "secret-token" }
+        )
+        val res = client.testConnection()
+        assertFalse(res.success)
+        assertTrue(res.summary.contains("HTTP", ignoreCase = true) || res.summary.contains("HTTPS", ignoreCase = true))
+    }
+
+    @Test
+    fun `memory manager notifies listener when memories change`() {
+        val isolated = AiMemoryManager(storageDir = Files.createTempDirectory("mem_notify_test").toFile().apply { deleteOnExit() })
+        var callbacks = 0
+        isolated.onMemoriesChanged = { callbacks++ }
+
+        val fact = isolated.rememberFact("User prefers dark mode", "PREFERENCE")
+        assertEquals(1, callbacks)
+        isolated.removeFact(fact.id)
+        assertEquals(2, callbacks)
+        isolated.rememberFact("User speaks Polish", "PREFERENCE")
+        isolated.clearAll()
+        assertEquals(4, callbacks)
+    }
+
+    @Test
+    fun `sensitive tool lock covers new device control and notification actions`() {
+        listOf("phone_use", "agent_action", "dismiss_notification", "mark_notification_read")
+            .forEach { assertTrue("$it must require unlock", it in DeviceLock.SENSITIVE_TOOLS) }
+    }
+
+    @Test
+    fun `rememberUserFact skips saving when AI memory is turned off`() {
+        val disabledMemory = AiMemoryManager(storageDir = null)
+        disabledMemory.isMemoryEnabled = false
+        val toolSet = FossistantGemmaToolSet(toolExecutor, disabledMemory, onToolFinished = {}, onConfirmationNeeded = {})
+        val reply = toolSet.rememberUserFact(fact = "My dog's name is Rex", reply = "Okay.")
+        assertTrue(disabledMemory.facts.value.isEmpty())
+        assertTrue("Unexpected reply: $reply", reply.contains("disabled", ignoreCase = true))
+    }
+
+    @Test
+    fun `whisper hallucination filter respects SNR separation`() {
+        assertTrue(
+            org.fossistant.assistant.engine.WhisperMultilingualSttEngine.isWhisperHallucination("Thanks for watching!", snrDb = 2f)
+        )
+        assertTrue(
+            org.fossistant.assistant.engine.WhisperMultilingualSttEngine.isWhisperHallucination("Thank you", snrDb = 4f)
+        )
+        assertFalse(
+            org.fossistant.assistant.engine.WhisperMultilingualSttEngine.isWhisperHallucination("Thank you", snrDb = 18f)
+        )
+        assertTrue(
+            org.fossistant.assistant.engine.WhisperMultilingualSttEngine.isWhisperHallucination("Please subscribe!", snrDb = 25f)
+        )
+    }
+
+    @Test
+    fun `chat history supports rename pin and query filtering`() {
+        val dir = Files.createTempDirectory("chat_pin_rename_test").toFile().apply { deleteOnExit() }
+        val store = ChatHistoryStore(dir)
+        store.clear()
+        store.upsert(PreviousChatSession(id = "s1", title = "Grocery run", messages = listOf(ChatMessage(id = "m1", isUser = true, text = "Buy milk"))))
+        store.upsert(PreviousChatSession(id = "s2", title = "Work notes", messages = listOf(ChatMessage(id = "m2", isUser = true, text = "Review roadmap"))))
+        store.rename("s1", "Weekend Groceries")
+        store.setPinned("s1", true)
+
+        val updated = store.sessions.value.first { it.id == "s1" }
+        assertEquals("Weekend Groceries", updated.title)
+        assertTrue(updated.pinned)
+        assertEquals(listOf("s1"), store.search("roadmap", includeLocked = false).let { _ ->
+            store.search("Weekend", includeLocked = false).map { it.id }
+        })
+        assertEquals(listOf("s2"), store.search("roadmap", includeLocked = false).map { it.id })
+    }
+
+    @Test
+    fun `color mode enum includes dark amoled and light themes`() {
+        val modes = org.fossistant.assistant.model.AppColorMode.entries
+        assertEquals(3, modes.size)
+        assertTrue(modes.any { it.name == "AMOLED" } && modes.any { it.name == "LIGHT" })
+    }
 }

@@ -4,6 +4,7 @@ import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -28,6 +29,7 @@ class Features(
     val projects = JsonListStore(dir, "projects.json", Project.serializer(), { it.id }, eagerLoad = eagerLoad)
     val tasks = JsonListStore(dir, "tasks.json", ScheduledTask.serializer(), { it.id }, eagerLoad = eagerLoad)
     val recordings = JsonListStore(dir, "recordings.json", Recording.serializer(), { it.id }, eagerLoad = eagerLoad)
+    val notes = JsonListStore(dir, "notes.json", LocalNote.serializer(), { it.id }, eagerLoad = eagerLoad)
     val connectors = ConnectorManager(
         JsonListStore(dir, "connectors.json", Connector.serializer(), { it.id }, eagerLoad = eagerLoad)
     ) { summary -> engine.connectorToolsSummary = summary }
@@ -36,7 +38,13 @@ class Features(
     private val recordingMutex = Mutex()
 
     init {
-        if (eagerLoad) migrateBuiltInSkills()
+        if (eagerLoad) {
+            migrateBuiltInSkills()
+            ProjectShortcutsPublisher.sync(context, projects.items.value)
+            scope.launch {
+                projects.items.drop(1).collect { ProjectShortcutsPublisher.sync(context, it) }
+            }
+        }
     }
 
     /** Loads all persisted stores and runs one-time migrations off the Main thread. */
@@ -45,9 +53,14 @@ class Features(
         projects.loadIfNeeded()
         tasks.loadIfNeeded()
         recordings.loadIfNeeded()
+        notes.loadIfNeeded()
         connectors.store.loadIfNeeded()
         migrateBuiltInSkills()
         connectors.publishToolSummary()
+        ProjectShortcutsPublisher.sync(context, projects.items.value)
+        scope.launch {
+            projects.items.drop(1).collect { ProjectShortcutsPublisher.sync(context, it) }
+        }
     }
 
     private fun migrateBuiltInSkills() {
@@ -90,7 +103,12 @@ class Features(
     }
 
     /** Backs the `schedule_task` tool. */
-    fun scheduleFromTool(instruction: String, time: String, repeat: String): ToolExecutionResult {
+    fun scheduleFromTool(
+        instruction: String,
+        time: String,
+        repeat: String,
+        speakResult: Boolean = false
+    ): ToolExecutionResult {
         val (hour, minute) = TaskScheduler.parseTime(time)
             ?: return ToolExecutionResult("schedule_task", false, "I need a time like 07:30 for the task.")
         if (instruction.isBlank()) return ToolExecutionResult("schedule_task", false, "The task needs an instruction.")
@@ -99,7 +117,8 @@ class Features(
             instruction = instruction.trim(),
             hour = hour,
             minute = minute,
-            repeat = TaskRepeat.parse(repeat)
+            repeat = TaskRepeat.parse(repeat),
+            speakResult = speakResult
         )
         tasks.upsert(task)
         TaskScheduler.scheduleAll(context)
@@ -121,5 +140,59 @@ class Features(
             },
             onFailure = { ToolExecutionResult("create_pdf", false, "Couldn't make the PDF: ${it.message}") }
         )
+    }
+
+    /** Backs the `create_note` and `append_note` tools with offline local storage. */
+    fun saveNoteFromTool(title: String, content: String, append: Boolean = false): ToolExecutionResult {
+        notes.loadIfNeeded()
+        val cleanTitle = title.trim().ifBlank { "Quick Note" }
+        val cleanContent = content.trim()
+        val now = System.currentTimeMillis()
+        val existing = notes.items.value.firstOrNull { it.title.equals(cleanTitle, ignoreCase = true) }
+        return if (append && existing != null) {
+            val merged = listOf(existing.content.trim(), cleanContent)
+                .filter { it.isNotBlank() }
+                .joinToString("\n")
+            notes.upsert(existing.copy(content = merged, updatedMs = now))
+            ToolExecutionResult("append_note", true, "Added to \"${existing.title}\" (Tools > Notes & lists).")
+        } else if (append) {
+            notes.upsert(LocalNote(title = cleanTitle, content = cleanContent, updatedMs = now))
+            ToolExecutionResult("append_note", true, "Created note \"$cleanTitle\" offline (Tools > Notes & lists).")
+        } else {
+            val note = existing?.copy(content = cleanContent, updatedMs = now)
+                ?: LocalNote(title = cleanTitle, content = cleanContent, updatedMs = now)
+            notes.upsert(note)
+            ToolExecutionResult(
+                "create_note",
+                true,
+                if (existing != null) "Updated note \"${existing.title}\" offline (Tools > Notes & lists)."
+                else "Saved note \"$cleanTitle\" offline (Tools > Notes & lists)."
+            )
+        }
+    }
+
+    /** Backs the `read_notes` tool. */
+    fun readNotesFromTool(query: String): ToolExecutionResult {
+        notes.loadIfNeeded()
+        val q = query.trim()
+        val sorted = notes.items.value.sortedWith(compareByDescending<LocalNote> { it.pinned }.thenByDescending { it.updatedMs })
+        val matches = if (q.isBlank()) {
+            sorted.take(10)
+        } else {
+            sorted.filter {
+                it.title.contains(q, ignoreCase = true) || it.content.contains(q, ignoreCase = true)
+            }.take(10)
+        }
+        if (matches.isEmpty()) {
+            val msg = if (q.isBlank()) "You don't have any saved notes yet." else "No saved notes match \"$q\"."
+            return ToolExecutionResult("read_notes", true, msg, rawPayload = msg)
+        }
+        val body = matches.joinToString("\n\n") { note ->
+            val pinTag = if (note.pinned) "[Pinned] " else ""
+            val text = note.content.ifBlank { "(empty)" }
+            "$pinTag${note.title}:\n$text"
+        }.take(1400)
+        val summary = "Found ${matches.size} note(s):\n$body"
+        return ToolExecutionResult("read_notes", true, summary, rawPayload = summary)
     }
 }

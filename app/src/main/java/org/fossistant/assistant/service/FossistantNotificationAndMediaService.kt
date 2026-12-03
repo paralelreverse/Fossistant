@@ -8,6 +8,7 @@ import android.content.Intent
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
+import android.os.Build
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -51,7 +52,6 @@ class FossistantNotificationAndMediaService : NotificationListenerService() {
         super.onListenerConnected()
         activeInstance = this
         runCatching { activeNotifications?.forEach { recordNotification(it) } }
-        VoiceWakeWordService.startIfEnabled(applicationContext)
     }
 
     override fun onListenerDisconnected() {
@@ -72,9 +72,47 @@ class FossistantNotificationAndMediaService : NotificationListenerService() {
         if (sbn.packageName == packageName) return
         if ((notification.flags and Notification.FLAG_ONGOING_EVENT) != 0) return
         val extras = notification.extras ?: return
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
-        val text = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
+        val baseTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        var title = baseTitle
+        var text = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
             ?: extras.getCharSequence(Notification.EXTRA_TEXT))?.toString()?.trim().orEmpty()
+
+        // Parse MessagingStyle EXTRA_MESSAGES so group chats expose the actual sender name.
+        val msgBundles = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                extras.getParcelableArray(Notification.EXTRA_MESSAGES, android.os.Parcelable::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+            }
+        }.getOrNull()
+        val lastBundle = msgBundles?.lastOrNull() as? Bundle
+        if (lastBundle != null) {
+            val senderName = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val person = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        lastBundle.getParcelable("sender_person", android.app.Person::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        lastBundle.getParcelable<android.app.Person>("sender_person")
+                    }
+                    person?.name?.toString()?.trim()
+                } else {
+                    null
+                }
+            }.getOrNull()?.takeIf { it.isNotBlank() }
+                ?: lastBundle.getCharSequence("sender")?.toString()?.trim()?.takeIf { it.isNotBlank() }
+            val msgText = lastBundle.getCharSequence("text")?.toString()?.trim()
+            if (!msgText.isNullOrBlank()) text = msgText
+            if (!senderName.isNullOrBlank()) {
+                title = if (baseTitle.isNotBlank() && !baseTitle.equals(senderName, ignoreCase = true)) {
+                    "$senderName ($baseTitle)"
+                } else {
+                    senderName
+                }
+            }
+        }
+
         if (title.isEmpty() && text.isEmpty()) return
 
         val actions = notification.actions.orEmpty()
@@ -164,10 +202,63 @@ class FossistantNotificationAndMediaService : NotificationListenerService() {
                 resultsBundle.putCharSequence(remoteInput.resultKey, replyBody)
             }
             RemoteInput.addResultsToIntent(target.remoteInputs.toTypedArray(), fillInIntent, resultsBundle)
-            target.action.actionIntent.send(this, 0, fillInIntent)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                RemoteInput.setResultsSource(fillInIntent, RemoteInput.SOURCE_FREE_FORM_INPUT)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val opts = android.app.ActivityOptions.makeBasic()
+                    .setPendingIntentBackgroundActivityStartMode(android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
+                    .toBundle()
+                target.action.actionIntent.send(this, 0, fillInIntent, null, null, null, opts)
+            } else {
+                target.action.actionIntent.send(this, 0, fillInIntent)
+            }
+            replyableNotifications.remove(target.key)
+            recentNotifications.remove(target.key)
             "Replied to ${target.senderTitle}: \"$replyBody\""
         } catch (e: Exception) {
             "Failed to send notification reply: ${e.message}"
+        }
+    }
+
+    /** Marks matching notifications as read (when an action is offered) or dismisses them cleanly. */
+    fun dismissOrMarkRead(query: String = "", markAsRead: Boolean = false): String {
+        val q = query.trim().lowercase()
+        val matches = recentNotifications.values
+            .sortedByDescending { it.timestampMs }
+            .filter { n ->
+                q.isBlank() ||
+                    n.title.lowercase().contains(q) ||
+                    n.appLabel.lowercase().contains(q) ||
+                    n.messageText.lowercase().contains(q)
+            }
+        if (matches.isEmpty()) {
+            return if (q.isBlank()) "No recent notifications to clear." else "No notifications matching '$query'."
+        }
+        var count = 0
+        for (entry in matches) {
+            if (markAsRead) {
+                val sbn = runCatching { activeNotifications?.firstOrNull { it.key == entry.key } }.getOrNull()
+                val readAction = sbn?.notification?.actions?.firstOrNull { act ->
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                        act.semanticAction == Notification.Action.SEMANTIC_ACTION_MARK_AS_READ) ||
+                        act.title?.toString()?.contains("read", ignoreCase = true) == true
+                }
+                if (readAction?.actionIntent != null) {
+                    runCatching { readAction.actionIntent.send() }.onSuccess { count++ }
+                } else {
+                    runCatching { cancelNotification(entry.key) }.onSuccess { count++ }
+                }
+            } else {
+                runCatching { cancelNotification(entry.key) }.onSuccess { count++ }
+            }
+            recentNotifications.remove(entry.key)
+            replyableNotifications.remove(entry.key)
+        }
+        return if (count > 0) {
+            if (markAsRead) "Marked $count notification(s) as read." else "Dismissed $count notification(s)."
+        } else {
+            "Failed to update notifications."
         }
     }
 

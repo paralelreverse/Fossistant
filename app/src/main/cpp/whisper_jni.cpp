@@ -14,6 +14,37 @@
 static std::mutex g_whisper_mutex;
 static std::unordered_map<jlong, bool> g_whisper_gpu_map;
 
+static jstring new_utf8_jstring(JNIEnv* env, const std::string& utf8) {
+    jclass strCls = env->FindClass("java/lang/String");
+    jmethodID ctor = strCls ? env->GetMethodID(strCls, "<init>", "([BLjava/lang/String;)V") : nullptr;
+    if (!strCls || !ctor) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return env->NewStringUTF("");
+    }
+    const jsize len = static_cast<jsize>(utf8.size());
+    jbyteArray bytes = env->NewByteArray(len);
+    jstring charset = env->NewStringUTF("UTF-8");
+    if (!bytes || !charset) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (bytes) env->DeleteLocalRef(bytes);
+        if (charset) env->DeleteLocalRef(charset);
+        env->DeleteLocalRef(strCls);
+        return env->NewStringUTF("");
+    }
+    if (len > 0) {
+        env->SetByteArrayRegion(bytes, 0, len, reinterpret_cast<const jbyte*>(utf8.data()));
+    }
+    jstring out = static_cast<jstring>(env->NewObject(strCls, ctor, bytes, charset));
+    env->DeleteLocalRef(bytes);
+    env->DeleteLocalRef(charset);
+    env->DeleteLocalRef(strCls);
+    if (!out || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return env->NewStringUTF("");
+    }
+    return out;
+}
+
 extern "C" JNIEXPORT jlong JNICALL
 Java_org_fossistant_assistant_engine_WhisperMultilingualSttEngine_nativeInitWhisper(
     JNIEnv* env,
@@ -77,18 +108,39 @@ Java_org_fossistant_assistant_engine_WhisperMultilingualSttEngine_nativeTranscri
 
     jsize len = env->GetArrayLength(pcmSamples);
     int count = (sampleCount < len) ? sampleCount : static_cast<int>(len);
-    std::vector<float> pcmf32(count);
-
-    jshort* rawShorts = env->GetShortArrayElements(pcmSamples, nullptr);
-    if (!rawShorts) {
+    if (count <= 0) {
         return env->NewStringUTF("");
     }
-    for (int i = 0; i < count; ++i) {
-        pcmf32[i] = static_cast<float>(rawShorts[i]) / 32768.0f;
-    }
-    env->ReleaseShortArrayElements(pcmSamples, rawShorts, JNI_ABORT);
+    std::vector<float> pcmf32(static_cast<size_t>(count));
 
-    const char* langStr = langCode ? env->GetStringUTFChars(langCode, nullptr) : "en";
+    // Read PCM in small stack chunks via GetShortArrayRegion to avoid pinning or duplicating the whole Java array.
+    constexpr int kChunk = 4096;
+    jshort chunk[kChunk];
+    constexpr float kInvShortMax = 1.0f / 32768.0f;
+    for (int offset = 0; offset < count; offset += kChunk) {
+        const int n = (count - offset < kChunk) ? (count - offset) : kChunk;
+        env->GetShortArrayRegion(pcmSamples, offset, n, chunk);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return env->NewStringUTF("");
+        }
+        for (int i = 0; i < n; ++i) {
+            pcmf32[static_cast<size_t>(offset + i)] = static_cast<float>(chunk[i]) * kInvShortMax;
+        }
+    }
+
+    const char* rawLangChars = nullptr;
+    if (langCode) {
+        rawLangChars = env->GetStringUTFChars(langCode, nullptr);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            if (rawLangChars) {
+                env->ReleaseStringUTFChars(langCode, rawLangChars);
+                rawLangChars = nullptr;
+            }
+        }
+    }
+    const char* langStr = (rawLangChars && strlen(rawLangChars) > 0) ? rawLangChars : "en";
 
     whisper_full_params wparams = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     const unsigned hw = std::thread::hardware_concurrency();
@@ -103,7 +155,7 @@ Java_org_fossistant_assistant_engine_WhisperMultilingualSttEngine_nativeTranscri
     wparams.suppress_blank = true;
     wparams.suppress_nst = true;    // suppress non-speech tokens ([Music], (sighs), ...) at decode time
     wparams.temperature_inc = 0.0f; // no temperature-fallback re-decodes: predictable latency for live voice
-    wparams.language = (langStr && strlen(langStr) > 0) ? langStr : "en";
+    wparams.language = langStr;
 
     // Size the encoder window to the utterance instead of always encoding a padded 30s window
     // (1500 frames = 30s, i.e. 320 samples per frame). Short commands still decode 2-3x faster. Smaller
@@ -115,8 +167,8 @@ Java_org_fossistant_assistant_engine_WhisperMultilingualSttEngine_nativeTranscri
     wparams.max_tokens = 24 + (count / 16000 + 1) * 10;
 
     int rc = whisper_full(ctx, wparams, pcmf32.data(), count);
-    if (langCode && langStr) {
-        env->ReleaseStringUTFChars(langCode, langStr);
+    if (langCode && rawLangChars) {
+        env->ReleaseStringUTFChars(langCode, rawLangChars);
     }
 
     if (rc != 0) {
@@ -136,7 +188,7 @@ Java_org_fossistant_assistant_engine_WhisperMultilingualSttEngine_nativeTranscri
             result += text;
         }
     }
-    return env->NewStringUTF(result.c_str());
+    return new_utf8_jstring(env, result);
 }
 
 extern "C" JNIEXPORT void JNICALL

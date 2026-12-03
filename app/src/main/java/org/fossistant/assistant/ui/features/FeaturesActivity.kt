@@ -38,6 +38,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Cable
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Folder
@@ -54,13 +55,17 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -73,6 +78,8 @@ import kotlinx.coroutines.launch
 import org.fossistant.assistant.FossistantApp
 import org.fossistant.assistant.features.HealthData
 import org.fossistant.assistant.features.WritingTools
+import org.fossistant.assistant.model.AppColorMode
+import org.fossistant.assistant.model.BlobMoodTheme
 import org.fossistant.assistant.ui.MainActivity
 
 /** Screens of the Tools hub. */
@@ -80,6 +87,7 @@ internal enum class ToolScreen(val title: String) {
     HUB("Tools"),
     INTERPRETER("Interpreter"),
     RECORDER("Record"),
+    NOTES("Notes & lists"),
     TASKS("Scheduled tasks"),
     RESEARCH("Deep Research"),
     SKILLS("Skills"),
@@ -90,8 +98,8 @@ internal enum class ToolScreen(val title: String) {
 }
 
 /**
- * The Tools hub: interpreter, record mode, scheduled tasks and briefs, Deep Research, skills, projects,
- * connectors (MCP), Health Connect and writing tools.
+ * The Tools hub: interpreter, record mode, offline notes, scheduled tasks and briefs, Deep Research, skills,
+ * projects, connectors (MCP), Health Connect and writing tools.
  */
 class FeaturesActivity : ComponentActivity() {
 
@@ -103,36 +111,58 @@ class FeaturesActivity : ComponentActivity() {
                 ?: ToolScreen.HUB
         }
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(primary = Accent, secondary = Accent, background = Background, surface = Card)) {
-                var screen by rememberSaveable { mutableStateOf(startScreen) }
-                BackHandler(enabled = screen != ToolScreen.HUB) { screen = ToolScreen.HUB }
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Background)
-                        .statusBarsPadding()
-                        .navigationBarsPadding()
-                        .imePadding()
-                ) {
-                    TopBar(screen.title) { if (screen == ToolScreen.HUB) finish() else screen = ToolScreen.HUB }
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        when (screen) {
-                            ToolScreen.HUB -> HubScreen { screen = it }
-                            ToolScreen.INTERPRETER -> InterpreterScreen()
-                            ToolScreen.RECORDER -> RecorderScreen(::openChatWithPrompt)
-                            ToolScreen.TASKS -> TasksScreen()
-                            ToolScreen.RESEARCH -> ResearchScreen { question ->
-                                FossistantApp.pendingResearchQuestion = question
-                                openMain()
+            val settingsRev by FossistantApp.settingsRevision.collectAsState()
+            val palette = remember(settingsRev) {
+                featurePaletteFor(FossistantApp.currentMoodTheme, FossistantApp.colorMode)
+            }
+            val colorScheme = if (palette.isLight) {
+                lightColorScheme(
+                    primary = palette.accent,
+                    secondary = palette.accent,
+                    background = palette.background,
+                    surface = palette.card
+                )
+            } else {
+                darkColorScheme(
+                    primary = palette.accent,
+                    secondary = palette.accent,
+                    background = palette.background,
+                    surface = palette.card
+                )
+            }
+            CompositionLocalProvider(LocalFeaturePalette provides palette) {
+                MaterialTheme(colorScheme = colorScheme) {
+                    var screen by rememberSaveable { mutableStateOf(startScreen) }
+                    BackHandler(enabled = screen != ToolScreen.HUB) { screen = ToolScreen.HUB }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Background)
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                            .imePadding()
+                    ) {
+                        TopBar(screen.title) { if (screen == ToolScreen.HUB) finish() else screen = ToolScreen.HUB }
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                            when (screen) {
+                                ToolScreen.HUB -> HubScreen { screen = it }
+                                ToolScreen.INTERPRETER -> InterpreterScreen()
+                                ToolScreen.RECORDER -> RecorderScreen(::openChatWithPrompt)
+                                ToolScreen.NOTES -> NotesScreen(::openChatWithPrompt)
+                                ToolScreen.TASKS -> TasksScreen()
+                                ToolScreen.RESEARCH -> ResearchScreen { question ->
+                                    FossistantApp.pendingResearchQuestion = question
+                                    openMain()
+                                }
+                                ToolScreen.SKILLS -> SkillsScreen()
+                                ToolScreen.PROJECTS -> ProjectsScreen { projectId ->
+                                    FossistantApp.pendingProjectChatId = projectId
+                                    openMain()
+                                }
+                                ToolScreen.CONNECTORS -> ConnectorsScreen()
+                                ToolScreen.HEALTH -> HealthScreen()
+                                ToolScreen.WRITING -> WritingScreen()
                             }
-                            ToolScreen.SKILLS -> SkillsScreen()
-                            ToolScreen.PROJECTS -> ProjectsScreen { projectId ->
-                                FossistantApp.pendingProjectChatId = projectId
-                                openMain()
-                            }
-                            ToolScreen.CONNECTORS -> ConnectorsScreen()
-                            ToolScreen.HEALTH -> HealthScreen()
-                            ToolScreen.WRITING -> WritingScreen()
                         }
                     }
                 }
@@ -166,15 +196,73 @@ class FeaturesActivity : ComponentActivity() {
     }
 }
 
-// ---- Shared look -------------------------------------------------------------------------------------------
+// ---- Shared look (synced to user's mood theme and color mode) ----------------------------------------------
 
-internal val Background = Color(0xFF0B0F1A)
-internal val Card = Color(0xFF141A2A)
-internal val CardBorder = Color(0xFF263049)
-internal val Accent = Color(0xFFA78BFA)
-internal val TextPrimary = Color(0xFFE2E8F0)
-internal val TextSecondary = Color(0xFF94A3B8)
-internal val Danger = Color(0xFFF87171)
+internal data class FeaturePalette(
+    val background: Color,
+    val card: Color,
+    val cardBorder: Color,
+    val accent: Color,
+    val primaryButton: Color,
+    val iconBadge: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val danger: Color,
+    val isLight: Boolean
+)
+
+internal fun featurePaletteFor(mood: BlobMoodTheme, mode: AppColorMode): FeaturePalette = when (mode) {
+    AppColorMode.LIGHT -> FeaturePalette(
+        background = Color(0xFFF4F6FB),
+        card = Color(0xFFFFFFFF),
+        cardBorder = mood.primaryAccent.copy(alpha = 0.25f),
+        accent = mood.primaryAccent,
+        primaryButton = mood.primaryAccent,
+        iconBadge = mood.primaryAccent.copy(alpha = 0.14f),
+        textPrimary = Color(0xFF0F172A),
+        textSecondary = Color(0xFF475569),
+        danger = Color(0xFFDC2626),
+        isLight = true
+    )
+    AppColorMode.AMOLED -> FeaturePalette(
+        background = Color.Black,
+        card = Color(0xFF0A0D14),
+        cardBorder = mood.primaryAccent.copy(alpha = 0.30f),
+        accent = mood.secondaryAccent,
+        primaryButton = mood.primaryAccent,
+        iconBadge = mood.coreNebulaColor,
+        textPrimary = Color(0xFFE2E8F0),
+        textSecondary = Color(0xFF94A3B8),
+        danger = Color(0xFFF87171),
+        isLight = false
+    )
+    AppColorMode.DARK -> FeaturePalette(
+        background = Color(0xFF0B0F1A),
+        card = Color(0xFF141A2A),
+        cardBorder = mood.primaryAccent.copy(alpha = 0.28f),
+        accent = mood.secondaryAccent,
+        primaryButton = mood.primaryAccent,
+        iconBadge = mood.coreNebulaColor,
+        textPrimary = Color(0xFFE2E8F0),
+        textSecondary = Color(0xFF94A3B8),
+        danger = Color(0xFFF87171),
+        isLight = false
+    )
+}
+
+internal val LocalFeaturePalette = staticCompositionLocalOf {
+    featurePaletteFor(BlobMoodTheme.COSMIC_NEBULA, AppColorMode.DARK)
+}
+
+internal val Background: Color @Composable get() = LocalFeaturePalette.current.background
+internal val Card: Color @Composable get() = LocalFeaturePalette.current.card
+internal val CardBorder: Color @Composable get() = LocalFeaturePalette.current.cardBorder
+internal val Accent: Color @Composable get() = LocalFeaturePalette.current.accent
+internal val PrimaryButtonBg: Color @Composable get() = LocalFeaturePalette.current.primaryButton
+internal val IconBadgeBg: Color @Composable get() = LocalFeaturePalette.current.iconBadge
+internal val TextPrimary: Color @Composable get() = LocalFeaturePalette.current.textPrimary
+internal val TextSecondary: Color @Composable get() = LocalFeaturePalette.current.textSecondary
+internal val Danger: Color @Composable get() = LocalFeaturePalette.current.danger
 
 @Composable
 private fun TopBar(title: String, onBack: () -> Unit) {
@@ -227,7 +315,7 @@ internal fun PrimaryButton(text: String, modifier: Modifier = Modifier, enabled:
         onClick = onClick,
         enabled = enabled,
         modifier = modifier,
-        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4C1D95), contentColor = Color.White)
+        colors = ButtonDefaults.buttonColors(containerColor = PrimaryButtonBg, contentColor = Color.White)
     ) { Text(text) }
 }
 
@@ -248,7 +336,8 @@ private data class HubEntry(val screen: ToolScreen, val icon: ImageVector, val d
 private fun HubScreen(onOpen: (ToolScreen) -> Unit) {
     val entries = listOf(
         HubEntry(ToolScreen.INTERPRETER, Icons.Default.Translate, "Two people, two languages: speak and hear each other translated."),
-        HubEntry(ToolScreen.RECORDER, Icons.Default.Mic, "Record a meeting or lecture. Transcribed and summarized on your phone."),
+        HubEntry(ToolScreen.RECORDER, Icons.Default.Mic, "Record a meeting or lecture. Transcribed, playable, and summarized on your phone."),
+        HubEntry(ToolScreen.NOTES, Icons.Default.Description, "Offline notes and interactive checklists saved privately on your phone."),
         HubEntry(ToolScreen.TASKS, Icons.Default.Schedule, "Morning brief, notification triage, and requests that run on a schedule."),
         HubEntry(ToolScreen.RESEARCH, Icons.Default.Search, "Searches several sources, reads them and writes a cited report."),
         HubEntry(ToolScreen.SKILLS, Icons.Default.AutoAwesome, "Saved instructions that kick in when you say a phrase."),
@@ -265,7 +354,7 @@ private fun HubScreen(onOpen: (ToolScreen) -> Unit) {
             FeatureCard(onClick = { onOpen(entry.screen) }) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
-                        modifier = Modifier.size(40.dp).background(Color(0xFF1F1B3A), RoundedCornerShape(12.dp)),
+                        modifier = Modifier.size(40.dp).background(IconBadgeBg, RoundedCornerShape(12.dp)),
                         contentAlignment = Alignment.Center
                     ) { Icon(entry.icon, contentDescription = null, tint = Accent) }
                     Spacer(Modifier.size(14.dp))
@@ -392,7 +481,7 @@ fun WritingActionButtons(enabled: Boolean, onAction: (WritingTools.Action) -> Un
                         enabled = enabled,
                         modifier = Modifier.weight(1f).heightIn(min = 40.dp),
                         contentPadding = PaddingValues(horizontal = 4.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF312E81), contentColor = Color.White)
+                        colors = ButtonDefaults.buttonColors(containerColor = PrimaryButtonBg, contentColor = Color.White)
                     ) { Text(action.label, fontSize = 12.sp, maxLines = 1) }
                 }
                 repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }

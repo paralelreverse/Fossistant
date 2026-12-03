@@ -93,7 +93,8 @@ class DeepResearch(
                 .header("User-Agent", "Mozilla/5.0 (Android 15; Mobile; rv:130.0) Gecko/130.0 Firefox/130.0")
                 .build()
             http.newCall(request).execute().use { response ->
-                val doc = Jsoup.parse(response.body?.string().orEmpty())
+                val html = org.fossistant.assistant.util.SharedHttp.readCappedText(response.body, 512 * 1024)
+                val doc = Jsoup.parse(html)
                 doc.select(".result").mapNotNull { element ->
                     val link = element.selectFirst("a.result__a") ?: return@mapNotNull null
                     val url = resolveDuckDuckGoUrl(link.attr("href")) ?: return@mapNotNull null

@@ -214,9 +214,18 @@ class HomeAssistantClient(
         else -> "Activated ${entity.name}."
     }
 
-    private fun request(path: String) = Request.Builder()
-        .url("$baseUrl$path")
-        .header("Authorization", "Bearer $token")
+    private fun request(path: String): Request.Builder {
+        val fullUrl = "$baseUrl$path"
+        if (token.isNotBlank() &&
+            !fullUrl.startsWith("https://", ignoreCase = true) &&
+            !org.fossistant.assistant.util.SharedHttp.isPrivateOrLanUrl(fullUrl)
+        ) {
+            throw IllegalArgumentException("Refusing to send Home Assistant access token over unencrypted HTTP to a public host. Use HTTPS.")
+        }
+        return Request.Builder()
+            .url(fullUrl)
+            .header("Authorization", "Bearer $token")
+    }
 
     private fun normalize(text: String): String =
         text.lowercase().replace('_', ' ').replace(Regex("[^\\p{L}\\p{Nd} ]"), " ").replace(Regex("\\s+"), " ").trim()

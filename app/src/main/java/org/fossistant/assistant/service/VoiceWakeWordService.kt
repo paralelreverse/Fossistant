@@ -54,6 +54,8 @@ class VoiceWakeWordService : Service() {
     companion object {
         const val CHANNEL_ID = "fossistant_wake_word_channel"
         const val NOTIFICATION_ID = 2001
+        const val ACTIVATION_CHANNEL_ID = "fossistant_wake_activation"
+        const val ACTIVATION_NOTIFICATION_ID = 2002
         private val NON_WORD_SPACE_REGEX = Regex("[^\\p{L}\\p{N}\\s]+")
         private val MULTI_SPACE_REGEX = Regex("\\s+")
         private val GENERIC_WAKE_PREFIXES = setOf("hey", "okay", "ok", "hello", "dear", "please")
@@ -90,13 +92,6 @@ class VoiceWakeWordService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!FossistantApp.isVoiceTriggerEnabled ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
-        ) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
         val notification = buildForegroundNotification()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -109,8 +104,22 @@ class VoiceWakeWordService : Service() {
             return START_NOT_STICKY
         }
 
+        if (!FossistantApp.isVoiceTriggerEnabled ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         startWakeWordLoop()
         return START_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        org.fossistant.assistant.util.AppLogger.w("VoiceWakeWordService", "Foreground service timeout (type=$fgsType); stopping")
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
     }
 
     private fun startWakeWordLoop() {
@@ -250,7 +259,8 @@ class VoiceWakeWordService : Service() {
         if (!matchesWakeCadence(samples, sensitivity)) return false
 
         val stt = app?.sttEngine ?: return false
-        val transcript = stt.transcribePcm16(samples, samples.size).lowercase().trim()
+        val wakeLanguage = org.fossistant.assistant.model.SupportedLanguage.fromCode(FossistantApp.preferredLanguageCode)
+        val transcript = stt.transcribePcm16(samples, samples.size, wakeLanguage).lowercase().trim()
         if (transcript.isBlank()) return false
 
         val normalized = org.fossistant.assistant.tools.FuzzyAppAndCommandMatcher
@@ -344,11 +354,38 @@ class VoiceWakeWordService : Service() {
             vibrator?.vibrate(VibrationEffect.createOneShot(80, VibrationEffect.DEFAULT_AMPLITUDE))
         } catch (_: Throwable) {}
 
-        val intent = Intent(this, AssistOverlayActivity::class.java).apply {
+        // Preferred on Android 10+: VoiceInteractionService.showSession bypasses background activity launch (BAL)
+        // restrictions cleanly and captures screen context at the same time.
+        if (FossistantVoiceInteractionService.activeService?.triggerAssistSession() == true) {
+            return
+        }
+
+        val openIntent = Intent(this, AssistOverlayActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra("AUTO_START_VOICE", true)
         }
-        startActivity(intent)
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            ACTIVATION_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            val wakeNotification = NotificationCompat.Builder(this, ACTIVATION_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("${FossistantApp.customAiName} is listening")
+                .setContentText("Tap to open voice assistant")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setContentIntent(pendingIntent)
+                .setFullScreenIntent(pendingIntent, true)
+                .setAutoCancel(true)
+                .setTimeoutAfter(8_000L)
+                .build()
+            nm?.notify(ACTIVATION_NOTIFICATION_ID, wakeNotification)
+        }
+        runCatching { startActivity(openIntent) }
     }
 
     private fun buildForegroundNotification(): Notification {
@@ -371,15 +408,23 @@ class VoiceWakeWordService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
+            val manager = getSystemService(NotificationManager::class.java) ?: return
+            val listeningChannel = NotificationChannel(
                 CHANNEL_ID,
                 "Voice Trigger Service",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
                 description = "Background hotword detection for Fossistant Assistant"
             }
-            val manager = getSystemService(NotificationManager::class.java)
-            manager?.createNotificationChannel(channel)
+            val activationChannel = NotificationChannel(
+                ACTIVATION_CHANNEL_ID,
+                "Wake Word Activation",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Heads-up prompt when your wake phrase opens Fossistant from the background"
+            }
+            manager.createNotificationChannel(listeningChannel)
+            manager.createNotificationChannel(activationChannel)
         }
     }
 
@@ -394,9 +439,22 @@ class VoiceWakeWordService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun shouldYieldMicrophone(): Boolean =
-        WhisperMultilingualSttEngine.isActiveSttSession ||
-            org.fossistant.assistant.features.RecordingService.state.value.isRecording
+    private fun shouldYieldMicrophone(): Boolean {
+        if (WhisperMultilingualSttEngine.isActiveSttSession ||
+            org.fossistant.assistant.features.RecordingService.state.value.isRecording ||
+            org.fossistant.assistant.features.LiveScreenShareService.active.value
+        ) {
+            return true
+        }
+        val pm = getSystemService(android.os.PowerManager::class.java)
+        if (pm?.isPowerSaveMode == true) return true
+        if (FossistantApp.wakeWordScreenOnOnly && pm?.isInteractive == false) return true
+        val am = getSystemService(android.media.AudioManager::class.java)
+        val mode = am?.mode
+        return mode == android.media.AudioManager.MODE_IN_CALL ||
+            mode == android.media.AudioManager.MODE_IN_COMMUNICATION ||
+            mode == android.media.AudioManager.MODE_RINGTONE
+    }
 }
 
 /**

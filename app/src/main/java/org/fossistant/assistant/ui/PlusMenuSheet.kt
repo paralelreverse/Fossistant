@@ -57,6 +57,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -240,6 +244,14 @@ private fun MainPage(
                 checked = state.isTemporaryChat,
                 moodTheme = moodTheme
             ) { actions.onToggleTemporary(it) }
+
+            Divider()
+            NavRow(
+                icon = Icons.Default.PictureAsPdf,
+                title = "Make a PDF",
+                subtitle = "Write and export a formatted document to Downloads",
+                moodTheme = moodTheme
+            ) { onDismiss(); actions.onMakePdf() }
 
             Divider()
             NavRow(
@@ -476,6 +488,9 @@ private fun ToggleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .semantics(mergeDescendants = true) {
+                role = Role.Switch
+            }
             .clickable { onCheckedChange(!checked) }
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -485,7 +500,8 @@ private fun ToggleRow(
         RowText(title, subtitle, Modifier.weight(1f))
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
+            modifier = Modifier.clearAndSetSemantics {},
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
                 checkedTrackColor = moodTheme.secondaryAccent.copy(alpha = 0.75f),

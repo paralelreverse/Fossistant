@@ -278,7 +278,7 @@ class FastMultilingualTtsEngine(private val context: Context?) {
             profilesForLanguage(language).first()
     }
 
-    private val pendingSpeechQueue = ConcurrentLinkedQueue<Pair<String, Boolean>>()
+    private val pendingSpeechQueue = ConcurrentLinkedQueue<Triple<String, Boolean, String?>>()
 
     // ---- Own playback pipeline -------------------------------------------------------------------
 
@@ -309,6 +309,9 @@ class FastMultilingualTtsEngine(private val context: Context?) {
     private var framesWrittenToTrack = 0L
 
     private val audioTrackLock = Any()
+    private val captionClockLock = Object()
+    @Volatile
+    private var lastAppliedProfileKey: String? = null
 
     @Volatile
     private var playbackThread: Thread? = null
@@ -322,6 +325,13 @@ class FastMultilingualTtsEngine(private val context: Context?) {
     private var smoothedLevel = 0f
 
     init {
+        context?.applicationContext?.let { appCtx ->
+            runCatching {
+                File(appCtx.cacheDir, "tts").listFiles()?.forEach { f ->
+                    if (!f.isDirectory && f.name.endsWith(".wav")) f.delete()
+                }
+            }
+        }
         initTtsIfNeeded()
     }
 
@@ -336,10 +346,11 @@ class FastMultilingualTtsEngine(private val context: Context?) {
                 if (status == TextToSpeech.SUCCESS) {
                     isReady = true
                     _lastTtsError.value = null
+                    lastAppliedProfileKey = null
                     applyVoiceProfile(_activeProfile.value)
                     while (pendingSpeechQueue.isNotEmpty()) {
                         val next = pendingSpeechQueue.poll() ?: break
-                        speakFast(next.first, next.second)
+                        speakFast(next.first, next.second, next.third)
                     }
                 } else {
                     isReady = false
@@ -370,7 +381,11 @@ class FastMultilingualTtsEngine(private val context: Context?) {
 
                     override fun onDone(utteranceId: String?) {
                         val id = utteranceId ?: return
-                        val state = synthesisStates.remove(id) ?: return
+                        val state = synthesisStates.remove(id)
+                        if (state == null) {
+                            deleteTempTtsFile(id)
+                            return
+                        }
                         if (state.generation == generation.get()) {
                             if (!state.streamedPcm) {
                                 // Engine did not stream PCM for file synthesis: play the finished WAV instead.
@@ -397,8 +412,13 @@ class FastMultilingualTtsEngine(private val context: Context?) {
                     }
 
                     override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                        val state = utteranceId?.let { synthesisStates.remove(it) } ?: return
-                        runCatching { state.file.delete() }
+                        val id = utteranceId ?: return
+                        val state = synthesisStates.remove(id)
+                        if (state != null) {
+                            runCatching { state.file.delete() }
+                        } else {
+                            deleteTempTtsFile(id)
+                        }
                     }
                 })
             }
@@ -409,9 +429,18 @@ class FastMultilingualTtsEngine(private val context: Context?) {
         }
     }
 
+    private fun deleteTempTtsFile(utteranceId: String) {
+        val appCtx = context?.applicationContext ?: return
+        runCatching { File(File(appCtx.cacheDir, "tts"), "$utteranceId.wav").delete() }
+    }
+
     private fun onSynthesisFailed(utteranceId: String?, errorCode: Int?) {
         val id = utteranceId ?: return
-        val state = synthesisStates.remove(id) ?: return
+        val state = synthesisStates.remove(id)
+        if (state == null) {
+            deleteTempTtsFile(id)
+            return
+        }
         runCatching { state.file.delete() }
         if (errorCode != null) {
             _lastTtsError.value = "TTS synthesis error (code $errorCode)"
@@ -443,11 +472,18 @@ class FastMultilingualTtsEngine(private val context: Context?) {
 
     private fun captionSegment(utteranceId: String): CaptionSegment? = captionSegments.firstOrNull { it.utteranceId == utteranceId }
 
-    /** Moves [caption]'s spoken position along with the speaker's playback head, ~20 times a second. */
+    /** Moves [caption]'s spoken position along with the speaker's playback head while speaking; sleeps idle otherwise. */
     private fun captionClockLoop() {
         while (!isShutdown && !Thread.currentThread().isInterrupted) {
             try {
-                Thread.sleep(CAPTION_TICK_MS)
+                synchronized(captionClockLock) {
+                    if (isShutdown) return
+                    if (_isSpeaking.value) {
+                        captionClockLock.wait(CAPTION_TICK_MS)
+                    } else {
+                        captionClockLock.wait()
+                    }
+                }
             } catch (_: InterruptedException) {
                 return
             }
@@ -525,11 +561,13 @@ class FastMultilingualTtsEngine(private val context: Context?) {
             if (item.generation != generation.get()) return
             val count = minOf(frameSamples, item.samples.size - offset)
             val written = runCatching { track.write(item.samples, offset, count, AudioTrack.WRITE_BLOCKING) }.getOrDefault(-1)
-            if (written <= 0) return
+            if (written <= 0 || item.generation != generation.get()) return
             synchronized(audioTrackLock) { framesWrittenToTrack += written }
             publishLevel(item.samples, offset, written)
             onAudioPcmAvailable?.let { callback ->
-                runCatching { callback(resampleTo16k(item.samples, offset, written, item.sampleRate)) }
+                if (item.generation == generation.get()) {
+                    runCatching { callback(resampleTo16k(item.samples, offset, written, item.sampleRate)) }
+                }
             }
             offset += written
         }
@@ -582,6 +620,7 @@ class FastMultilingualTtsEngine(private val context: Context?) {
         smoothedLevel = 0f
         _ttsAudioLevel.value = 0f
         _isSpeaking.value = false
+        synchronized(captionClockLock) { captionClockLock.notifyAll() }
     }
 
     private fun obtainTrack(sampleRate: Int): AudioTrack? {
@@ -719,8 +758,11 @@ class FastMultilingualTtsEngine(private val context: Context?) {
     private fun applyVoiceProfile(profile: FastTtsVoiceProfile, localeOverride: Locale? = null) {
         val engine = tts ?: return
         if (!isReady) return
+        val locale = localeOverride ?: profile.language.locale
+        val cacheKey = "${profile.id}:${locale.toLanguageTag()}"
+        if (lastAppliedProfileKey == cacheKey) return
+        lastAppliedProfileKey = cacheKey
         try {
-            val locale = localeOverride ?: profile.language.locale
             val result = engine.setLanguage(locale)
             if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
                 if (reportedMissingVoices.add(locale.language)) {
@@ -757,7 +799,7 @@ class FastMultilingualTtsEngine(private val context: Context?) {
         }
         if (!isReady || tts == null) {
             if (flushQueue) pendingSpeechQueue.clear()
-            pendingSpeechQueue.offer(Pair(text, flushQueue))
+            pendingSpeechQueue.offer(Triple(text, flushQueue, languageTag))
             initTtsIfNeeded()
             return
         }
@@ -779,9 +821,11 @@ class FastMultilingualTtsEngine(private val context: Context?) {
             addCaptionClause(utteranceId, clause)
             pendingUtteranceCount.incrementAndGet()
             _isSpeaking.value = true
+            synchronized(captionClockLock) { captionClockLock.notifyAll() }
             val res = runCatching { engine.synthesizeToFile(clause, params, file, utteranceId) }.getOrDefault(TextToSpeech.ERROR)
             if (res == TextToSpeech.ERROR) {
                 synthesisStates.remove(utteranceId)
+                runCatching { file.delete() }
                 activeUtterances.remove(utteranceId)
                 playbackQueue.offer(PlaybackItem.End(gen, utteranceId))
                 _lastTtsError.value = "TextToSpeech engine failed to queue speech."
@@ -842,6 +886,7 @@ class FastMultilingualTtsEngine(private val context: Context?) {
 
     fun shutdown() {
         isShutdown = true
+        synchronized(captionClockLock) { captionClockLock.notifyAll() }
         stop()
         try {
             tts?.shutdown()

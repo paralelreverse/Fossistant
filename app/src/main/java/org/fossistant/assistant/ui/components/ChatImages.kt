@@ -5,9 +5,12 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.LruCache
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -32,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,6 +53,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.fossistant.assistant.model.MediaAttachment
 import java.io.File
+
+private object ChatThumbnailCache {
+    private val maxKb: Int = ((Runtime.getRuntime().maxMemory() / 1024L) / 12L)
+        .coerceIn(4 * 1024L, 16 * 1024L).toInt()
+    private val cache = object : LruCache<String, Bitmap>(maxKb) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun get(key: String): Bitmap? = cache.get(key)?.takeIf { !it.isRecycled }
+    fun put(key: String, bitmap: Bitmap) {
+        if (!bitmap.isRecycled) cache.put(key, bitmap)
+    }
+}
 
 /**
  * Pictures in a chat bubble: photos the user attached and pictures made with image generation. Tapping one opens
@@ -70,11 +87,20 @@ fun ChatImages(
 private fun ChatImage(attachment: MediaAttachment, accent: Color, canSave: Boolean) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val bitmap by produceState<Bitmap?>(initialValue = null, attachment.uriString) {
-        value = withContext(Dispatchers.IO) { decodeThumbnail(context, attachment.uriString, 720) }
+    val cacheKey = remember(attachment.uriString) { "${attachment.uriString}#720" }
+    val cachedInitial = remember(cacheKey) { ChatThumbnailCache.get(cacheKey) }
+    val bitmap by produceState<Bitmap?>(initialValue = cachedInitial, cacheKey) {
+        if (value == null) {
+            value = withContext(Dispatchers.IO) {
+                ChatThumbnailCache.get(cacheKey) ?: decodeThumbnail(context, attachment.uriString, 720)?.also {
+                    ChatThumbnailCache.put(cacheKey, it)
+                }
+            }
+        }
     }
-    val shape = RoundedCornerShape(14.dp)
+    val shape = remember { RoundedCornerShape(14.dp) }
     val image = bitmap
+    val imageBitmap = remember(image) { image?.asImageBitmap() }
     Column {
         Box(
             modifier = Modifier
@@ -86,9 +112,9 @@ private fun ChatImage(attachment: MediaAttachment, accent: Color, canSave: Boole
                 .clickable { openImage(context, attachment) },
             contentAlignment = Alignment.Center
         ) {
-            if (image != null) {
+            if (imageBitmap != null) {
                 Image(
-                    bitmap = image.asImageBitmap(),
+                    bitmap = imageBitmap,
                     contentDescription = attachment.fileName,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxWidth()
@@ -109,7 +135,7 @@ private fun ChatImage(attachment: MediaAttachment, accent: Color, canSave: Boole
 
 @Composable
 private fun ImageAction(icon: ImageVector, label: String, accent: Color, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(12.dp)
+    val shape = remember { RoundedCornerShape(12.dp) }
     Row(
         modifier = Modifier
             .clip(shape)
@@ -143,15 +169,57 @@ private fun decodeThumbnail(context: Context, uriString: String, maxSide: Int): 
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     var sample = 1
     while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2
-    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-    if (file != null) {
+    val isJpeg = bounds.outMimeType.equals("image/jpeg", ignoreCase = true) ||
+        uriString.endsWith(".jpg", ignoreCase = true) ||
+        uriString.endsWith(".jpeg", ignoreCase = true)
+    val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = sample
+        // Opaque JPEGs use half the RAM in RGB_565 while PNGs/WebPs keep alpha in ARGB_8888.
+        inPreferredConfig = if (isJpeg) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+    }
+    val raw = if (file != null) {
         BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
     } else {
         context.contentResolver.openInputStream(Uri.parse(uriString))?.use {
             BitmapFactory.decodeStream(it, null, decodeOpts)
         }
-    }
+    } ?: return null
+    applyExifOrientation(context, file, uriString, raw)
 }.getOrNull()
+
+private fun applyExifOrientation(context: Context, file: File?, uriString: String, bitmap: Bitmap): Bitmap {
+    val orientation = runCatching {
+        if (file != null) {
+            ExifInterface(file.absolutePath).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        } else {
+            context.contentResolver.openInputStream(Uri.parse(uriString))?.use {
+                ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            } ?: ExifInterface.ORIENTATION_NORMAL
+        }
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    val matrix = Matrix()
+    when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+        ExifInterface.ORIENTATION_TRANSPOSE -> {
+            matrix.postRotate(90f)
+            matrix.preScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_TRANSVERSE -> {
+            matrix.postRotate(270f)
+            matrix.preScale(-1f, 1f)
+        }
+        else -> return bitmap
+    }
+    return runCatching {
+        val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (rotated !== bitmap) bitmap.recycle()
+        rotated
+    }.getOrDefault(bitmap)
+}
 
 /** A content:// URI other apps can open: generated pictures go through the app's FileProvider. */
 private fun shareableUri(context: Context, attachment: MediaAttachment): Uri? {

@@ -36,25 +36,39 @@ object AppIconSwitcher {
 
     /**
      * Enables the launcher `<activity-alias>` corresponding to [selectedTheme] and disables the others
-     * with [PackageManager.DONT_KILL_APP] so the home-screen app icon updates to match the blob's color style.
+     * with [PackageManager.DONT_KILL_APP] only when [org.fossistant.assistant.FossistantApp.syncLauncherIconWithTheme]
+     * is enabled, enabling the new alias BEFORE disabling old ones so the launcher never sees 0 enabled icons.
      */
-    fun applyLauncherIconForTheme(context: Context, selectedTheme: BlobMoodTheme) {
+    fun applyLauncherIconForTheme(
+        context: Context,
+        selectedTheme: BlobMoodTheme,
+        force: Boolean = false
+    ) {
+        if (!force && !org.fossistant.assistant.FossistantApp.syncLauncherIconWithTheme) return
         runCatching {
             val pm = context.packageManager
             val pkg = context.packageName
-            themeToAliasMap.forEach { (theme, aliasClassName) ->
-                val component = ComponentName(pkg, aliasClassName)
-                val targetState = if (theme == selectedTheme) {
-                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-                } else {
-                    PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-                }
-                if (pm.getComponentEnabledSetting(component) != targetState) {
+            val targetAlias = themeToAliasMap[selectedTheme]
+            if (targetAlias != null) {
+                val targetComp = ComponentName(pkg, targetAlias)
+                if (pm.getComponentEnabledSetting(targetComp) != PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
                     pm.setComponentEnabledSetting(
-                        component,
-                        targetState,
+                        targetComp,
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
                         PackageManager.DONT_KILL_APP
                     )
+                }
+            }
+            themeToAliasMap.forEach { (theme, aliasClassName) ->
+                if (theme != selectedTheme) {
+                    val component = ComponentName(pkg, aliasClassName)
+                    if (pm.getComponentEnabledSetting(component) != PackageManager.COMPONENT_ENABLED_STATE_DISABLED) {
+                        pm.setComponentEnabledSetting(
+                            component,
+                            PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                            PackageManager.DONT_KILL_APP
+                        )
+                    }
                 }
             }
         }

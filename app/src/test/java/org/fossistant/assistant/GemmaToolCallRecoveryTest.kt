@@ -42,4 +42,29 @@ class GemmaToolCallRecoveryTest {
         assertTrue(GemmaToolCallRecovery.parseFromError("Status Code: 13. Message: context full").isEmpty())
         assertTrue(GemmaToolCallRecovery.parseFromError(null).isEmpty())
     }
+
+    @Test
+    fun invokesToolsWithSnakeCaseAndCamelCaseArguments() {
+        val memory = org.fossistant.assistant.engine.AiMemoryManager(storageDir = null)
+        val executor = org.fossistant.assistant.tools.DeviceAndWebToolExecutor(context = null)
+        val toolSet = org.fossistant.assistant.engine.FossistantGemmaToolSet(
+            executor = executor,
+            memoryManager = memory,
+            onToolFinished = {},
+            onConfirmationNeeded = {}
+        )
+        val invoker = org.fossistant.assistant.engine.ToolSetInvoker(toolSet)
+        val calcResult = invoker.invoke("calculate", mapOf("expression" to "6 * 7", "reply" to "It is 42."))
+        assertTrue("Unexpected calculate result: $calcResult", calcResult.contains("42"))
+        val noteCamel = invoker.invoke(
+            "assistant_feature",
+            mapOf("featureAction" to "list_scheduled_tasks", "query" to "", "reply" to "Listed.")
+        )
+        assertTrue(!noteCamel.startsWith("Error: Unknown tool"))
+        val noteSnake = invoker.invoke(
+            "assistant_feature",
+            mapOf("feature_action" to "list_scheduled_tasks", "query" to "", "reply" to "Listed.")
+        )
+        assertTrue(!noteSnake.startsWith("Error: Unknown tool"))
+    }
 }

@@ -49,22 +49,28 @@ class ChatHistoryStore(
     /** Loads persisted chats and last-chat pointer once (safe to call from `Dispatchers.IO`). */
     fun loadIfNeeded() {
         if (!diskLoaded.compareAndSet(false, true)) return
-        if (!lastChatWrittenBeforeLoad && cachedLastChat == null) {
-            cachedLastChat = readLastChat()
-        }
-        if (clearedBeforeLoad) return
-        val fromDisk = load()
-        if (fromDisk.isEmpty()) return
-        _sessions.update { current ->
-            val currentIds = current.mapTo(HashSet()) { it.id }
-            val filteredDisk = fromDisk.filter { it.id !in deletedIdsBeforeLoad && it.id !in currentIds }
-            (current + filteredDisk).take(MAX_CHATS)
+        synchronized(this) {
+            if (!lastChatWrittenBeforeLoad && cachedLastChat == null) {
+                cachedLastChat = readLastChat()
+            }
+            if (clearedBeforeLoad) return
+            val fromDisk = load()
+            if (fromDisk.isEmpty()) return
+            _sessions.update { current ->
+                val currentIds = current.mapTo(HashSet()) { it.id }
+                val filteredDisk = fromDisk.filter { it.id !in deletedIdsBeforeLoad && it.id !in currentIds }
+                (current + filteredDisk)
+                    .sortedWith(compareByDescending<PreviousChatSession> { it.pinned }.thenByDescending { it.updatedAtEpochMs })
+                    .take(MAX_CHATS)
+            }
         }
     }
 
-    /** Inserts or replaces a chat and moves it to the top of the list. */
+    /** Inserts or replaces a chat and moves it to the top of its section (pinned vs recent). */
     fun upsert(session: PreviousChatSession) {
+        loadIfNeeded()
         val cleaned = session.copy(
+            updatedAtEpochMs = if (session.updatedAtEpochMs > 0L) session.updatedAtEpochMs else System.currentTimeMillis(),
             messages = session.messages.takeLast(MAX_MESSAGES_PER_CHAT).map { message ->
                 message.copy(
                     isStreaming = false,
@@ -75,9 +81,40 @@ class ChatHistoryStore(
         )
         deletedIdsBeforeLoad.remove(cleaned.id)
         _sessions.update { current ->
-            (listOf(cleaned) + current.filterNot { it.id == session.id }).take(MAX_CHATS)
+            (listOf(cleaned) + current.filterNot { it.id == session.id })
+                .sortedWith(compareByDescending<PreviousChatSession> { it.pinned })
+                .take(MAX_CHATS)
         }
         persist()
+    }
+
+    fun rename(sessionId: String, newTitle: String) {
+        val trimmed = newTitle.trim().take(64)
+        if (trimmed.isEmpty()) return
+        loadIfNeeded()
+        _sessions.update { current ->
+            current.map { if (it.id == sessionId) it.copy(title = trimmed) else it }
+        }
+        persist()
+    }
+
+    fun setPinned(sessionId: String, pinned: Boolean) {
+        loadIfNeeded()
+        _sessions.update { current ->
+            current.map { if (it.id == sessionId) it.copy(pinned = pinned) else it }
+                .sortedWith(compareByDescending<PreviousChatSession> { it.pinned })
+        }
+        persist()
+    }
+
+    fun search(query: String, includeLocked: Boolean): List<PreviousChatSession> {
+        val visible = _sessions.value.filter { includeLocked || !it.locked }
+        val q = query.trim()
+        if (q.isEmpty()) return visible
+        return visible.filter { s ->
+            s.title.contains(q, ignoreCase = true) ||
+                s.messages.any { it.text.contains(q, ignoreCase = true) }
+        }
     }
 
     /**
@@ -123,16 +160,35 @@ class ChatHistoryStore(
     }
 
     fun delete(sessionId: String) {
+        loadIfNeeded()
         if (!diskLoaded.get()) deletedIdsBeforeLoad.add(sessionId)
-        _sessions.update { current -> current.filterNot { it.id == sessionId } }
+        val removed = _sessions.value.firstOrNull { it.id == sessionId }
+        val remaining = _sessions.value.filterNot { it.id == sessionId }
+        _sessions.value = remaining
+        deleteOrphanedAttachments(removed?.let { listOf(it) }.orEmpty(), remaining)
         persist()
     }
 
     fun clear() {
-        if (!diskLoaded.get()) clearedBeforeLoad = true
+        clearedBeforeLoad = true
+        val old = _sessions.value
         deletedIdsBeforeLoad.clear()
         _sessions.value = emptyList()
+        deleteOrphanedAttachments(old, emptyList())
         persist()
+    }
+
+    private fun deleteOrphanedAttachments(removed: List<PreviousChatSession>, kept: List<PreviousChatSession>) {
+        if (removed.isEmpty()) return
+        val keptUris = kept.flatMap { it.messages }.flatMap { it.attachments }.mapTo(HashSet()) { it.uriString }
+        val orphanPaths = removed.flatMap { it.messages }.flatMap { it.attachments }
+            .map { it.uriString }
+            .filter { it !in keptUris && it.startsWith("/") && (it.contains("/generated_images/") || it.contains("/attachments/")) }
+        if (orphanPaths.isNotEmpty()) {
+            writer.execute {
+                orphanPaths.forEach { path -> runCatching { File(path).delete() } }
+            }
+        }
     }
 
     /**
@@ -170,10 +226,15 @@ class ChatHistoryStore(
         return sessions
     }
 
+    private val persistScheduled = AtomicBoolean(false)
+
     private fun persist() {
         val target = file ?: return
-        val snapshot = _sessions.value
+        // Coalesce bursty back-to-back updates into a single atomic disk write of the latest snapshot.
+        if (!persistScheduled.compareAndSet(false, true)) return
         writer.execute {
+            persistScheduled.set(false)
+            val snapshot = _sessions.value
             try {
                 val temp = File(target.parentFile, "${target.name}.tmp")
                 temp.writeText(json.encodeToString(serializer, snapshot))

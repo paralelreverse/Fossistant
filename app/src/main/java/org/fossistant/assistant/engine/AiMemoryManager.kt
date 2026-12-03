@@ -50,6 +50,9 @@ class AiMemoryManager(
     @Volatile
     var isMemoryEnabled: Boolean = true
 
+    @Volatile
+    var onMemoriesChanged: (() -> Unit)? = null
+
     init {
         if (eagerLoad) loadIfNeeded()
     }
@@ -118,6 +121,7 @@ class AiMemoryManager(
             }
             _facts.value = internalList.toList()
             saveToDiskLocked()
+            onMemoriesChanged?.invoke()
             return entry
         }
     }
@@ -126,24 +130,31 @@ class AiMemoryManager(
         rememberFact(factText, category)
 
     fun removeFact(id: String) {
-        synchronized(storeLock) {
+        val removed = synchronized(storeLock) {
             if (!diskLoaded.get()) removedIdsBeforeLoad.add(id)
-            internalList.removeAll { it.id == id }
-            _facts.value = internalList.toList()
-            saveToDiskLocked()
+            val changed = internalList.removeAll { it.id == id }
+            if (changed) {
+                _facts.value = internalList.toList()
+                saveToDiskLocked()
+            }
+            changed
         }
+        if (removed) onMemoriesChanged?.invoke()
     }
 
     fun removeMemoryFact(id: String) = removeFact(id)
 
     fun clearAll() {
-        synchronized(storeLock) {
+        val hadFacts = synchronized(storeLock) {
             if (!diskLoaded.get()) clearedBeforeLoad = true
             removedIdsBeforeLoad.clear()
+            val changed = internalList.isNotEmpty()
             internalList.clear()
             _facts.value = emptyList()
             saveToDiskLocked()
+            changed
         }
+        if (hadFacts) onMemoriesChanged?.invoke()
     }
 
     fun clearAllMemories() = clearAll()

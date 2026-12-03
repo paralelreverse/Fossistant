@@ -2,6 +2,7 @@ package org.fossistant.assistant.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -92,18 +93,25 @@ private fun presentationFor(toolName: String): ToolPresentation = when (toolName
 fun ToolActivityChips(
     tools: List<ToolExecutionResult>,
     accent: Color,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onConfirmTool: () -> Unit = {},
+    onCancelTool: () -> Unit = {}
 ) {
     // A chart or infographic that is drawn needs no chip of its own.
     val shown = tools.filterNot { it.visual != null && it.visual.kind != VisualKind.PHOTOS }
     if (shown.isEmpty()) return
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        shown.forEach { tool -> ToolActivityChip(tool, accent) }
+        shown.forEach { tool -> ToolActivityChip(tool, accent, onConfirmTool, onCancelTool) }
     }
 }
 
 @Composable
-private fun ToolActivityChip(tool: ToolExecutionResult, accent: Color) {
+private fun ToolActivityChip(
+    tool: ToolExecutionResult,
+    accent: Color,
+    onConfirmTool: () -> Unit,
+    onCancelTool: () -> Unit
+) {
     val presentation = presentationFor(tool.toolName)
     val failed = !tool.success && !tool.isPending
     val waitingColor = Color(0xFFFBBF24)
@@ -125,8 +133,7 @@ private fun ToolActivityChip(tool: ToolExecutionResult, accent: Color) {
         else -> tool.displayDetail
     }
     val shape = RoundedCornerShape(12.dp)
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
+    Column(
         modifier = Modifier
             .widthIn(max = 300.dp)
             .clip(shape)
@@ -134,37 +141,69 @@ private fun ToolActivityChip(tool: ToolExecutionResult, accent: Color) {
             .border(1.dp, tint.copy(alpha = 0.30f), shape)
             .padding(horizontal = 10.dp, vertical = 6.dp)
     ) {
-        if (tool.isPending) {
-            CircularProgressIndicator(
-                color = tint,
-                strokeWidth = 1.5.dp,
-                modifier = Modifier.size(13.dp)
-            )
-        } else {
-            Icon(
-                imageVector = if (failed) Icons.Filled.ErrorOutline else presentation.icon,
-                contentDescription = null,
-                tint = tint,
-                modifier = Modifier.size(15.dp)
-            )
-        }
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-            text = label,
-            color = tint,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1
-        )
-        if (!detail.isNullOrBlank()) {
-            Spacer(modifier = Modifier.width(6.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (tool.isPending) {
+                CircularProgressIndicator(
+                    color = tint,
+                    strokeWidth = 1.5.dp,
+                    modifier = Modifier.size(13.dp)
+                )
+            } else {
+                Icon(
+                    imageVector = if (failed) Icons.Filled.ErrorOutline else presentation.icon,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = detail,
-                color = Color(0xFFCBD5E1),
+                text = label,
+                color = tint,
                 fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
             )
+            if (!detail.isNullOrBlank()) {
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = detail,
+                    color = Color(0xFFCBD5E1),
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        if (tool.awaitingConfirmation) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(top = 6.dp)
+            ) {
+                Text(
+                    text = "Confirm",
+                    color = Color(0xFF06130D),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF34D399))
+                        .clickable(onClick = onConfirmTool)
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+                Text(
+                    text = "Cancel",
+                    color = Color(0xFFFCA5A5),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF3F1D24))
+                        .border(1.dp, Color(0xFFF87171).copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                        .clickable(onClick = onCancelTool)
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
         }
     }
 }

@@ -19,11 +19,23 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.OutputStream
+import java.security.SecureRandom
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import javax.crypto.AEADBadTagException
+import javax.crypto.Cipher
+import javax.crypto.CipherInputStream
+import javax.crypto.CipherOutputStream
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Export / import of everything the user created in the app, as one .zip: chats (with the pictures and files sent
@@ -34,10 +46,17 @@ object DataBackup {
 
     data class Summary(val chats: Int, val attachments: Int, val files: Int)
 
+    class PasswordRequiredException : IllegalStateException("This backup is password-protected. Enter its password to import.")
+    class WrongPasswordException : IllegalStateException("Incorrect backup password.")
+
     private const val FORMAT = 1
     private const val PREFS_NAME = "fossistant_prefs"
     private const val ATTACHMENT_PREFIX = "fossistant-backup:attachments/"
     private const val HOME_ASSISTANT_TOKEN_KEY = "home_assistant_token"
+    private val ENCRYPTED_MAGIC = "FOSSBAK1".toByteArray(Charsets.US_ASCII)
+    private const val SALT_BYTES = 16
+    private const val IV_BYTES = 12
+    private const val PBKDF2_ITERATIONS = 120_000
     internal const val MAX_ZIP_ENTRIES = 2_000
     internal const val MAX_TOTAL_UNCOMPRESSED_BYTES = 128L * 1024 * 1024
     internal const val MAX_SINGLE_ENTRY_BYTES = 32L * 1024 * 1024
@@ -47,71 +66,101 @@ object DataBackup {
     /** App data under filesDir that goes into a backup (relative paths; folders include their contents). */
     private val DATA_PATHS = listOf("chats/chats.json", "features", "ai_memory_store.json", "recordings")
 
-    suspend fun export(context: Context, target: Uri): Result<Summary> = withContext(Dispatchers.IO) {
+    suspend fun export(context: Context, target: Uri, password: String = ""): Result<Summary> = withContext(Dispatchers.IO) {
         runCatching {
-            val files = context.filesDir
-            var chatCount = 0
-            var attachmentCount = 0
-            var fileCount = 0
-            val resolver = context.contentResolver
-            resolver.openOutputStream(target)?.use { raw ->
-                ZipOutputStream(raw.buffered()).use { zip ->
-                    // Chats: copy every attachment into the backup and point the chat at that copy.
-                    val chatsFile = File(files, "chats/chats.json")
-                    if (chatsFile.exists()) {
-                        val copied = HashMap<String, String>()
-                        val chats = rewriteUris(json.parseToJsonElement(chatsFile.readText())) { uri ->
-                            copied[uri] ?: copyAttachment(context, uri, zip, copied.size)?.also {
-                                copied[uri] = it
-                                attachmentCount++
-                            }
-                        }
-                        chatCount = (chats as? JsonArray)?.size ?: 0
-                        zip.putNextEntry(ZipEntry("chats/chats.json"))
-                        zip.write(chats.toString().toByteArray())
-                        zip.closeEntry()
-                    }
-                    for (path in DATA_PATHS.drop(1)) {
-                        val source = File(files, path)
-                        if (!source.exists()) continue
-                        source.walkTopDown().filter { it.isFile && !it.name.endsWith(".tmp") }.forEach { file ->
-                            val relPath = file.relativeTo(files).invariantSeparatorsPath
-                            zip.putNextEntry(ZipEntry("files/$relPath"))
-                            if (relPath == "features/connectors.json") {
-                                zip.write(sanitizeConnectorBackupJson(file.readText()).toByteArray())
-                            } else {
-                                file.inputStream().use { it.copyTo(zip) }
-                            }
-                            zip.closeEntry()
-                            fileCount++
-                        }
-                    }
-                    zip.putNextEntry(ZipEntry("settings.json"))
-                    zip.write(exportPrefs(context).toString().toByteArray())
-                    zip.closeEntry()
-                    zip.putNextEntry(ZipEntry("manifest.json"))
-                    zip.write(buildJsonObject {
-                        put("app", "Fossistant")
-                        put("format", FORMAT)
-                        put("createdMs", System.currentTimeMillis())
-                        put("filesDir", files.absolutePath)
-                        put("chats", chatCount)
-                    }.toString().toByteArray())
-                    zip.closeEntry()
+            if (password.isBlank()) {
+                val resolver = context.contentResolver
+                resolver.openOutputStream(target)?.use { raw ->
+                    writePlainBackupZip(context, raw)
+                } ?: error("Couldn't write the backup file.")
+            } else {
+                val tempZip = File(context.cacheDir, "export_${System.currentTimeMillis()}.zip")
+                try {
+                    val summary = FileOutputStream(tempZip).use { raw -> writePlainBackupZip(context, raw) }
+                    val resolver = context.contentResolver
+                    resolver.openOutputStream(target)?.use { dest ->
+                        encryptFileToStream(tempZip, dest, password)
+                    } ?: error("Couldn't write the backup file.")
+                    summary
+                } finally {
+                    tempZip.delete()
                 }
-            } ?: error("Couldn't write the backup file.")
-            Summary(chatCount, attachmentCount, fileCount)
+            }
         }
     }
 
+    private fun writePlainBackupZip(context: Context, rawOut: OutputStream): Summary {
+        val files = context.filesDir
+        var chatCount = 0
+        var attachmentCount = 0
+        var fileCount = 0
+        ZipOutputStream(rawOut.buffered()).use { zip ->
+            // Chats: copy every attachment into the backup and point the chat at that copy.
+            val chatsFile = File(files, "chats/chats.json")
+            if (chatsFile.exists()) {
+                val copied = HashMap<String, String>()
+                val chats = rewriteUris(json.parseToJsonElement(chatsFile.readText())) { uri ->
+                    copied[uri] ?: copyAttachment(context, uri, zip, copied.size)?.also {
+                        copied[uri] = it
+                        attachmentCount++
+                    }
+                }
+                chatCount = (chats as? JsonArray)?.size ?: 0
+                zip.putNextEntry(ZipEntry("chats/chats.json"))
+                zip.write(chats.toString().toByteArray())
+                zip.closeEntry()
+            }
+            for (path in DATA_PATHS.drop(1)) {
+                val source = File(files, path)
+                if (!source.exists()) continue
+                source.walkTopDown().filter { it.isFile && !it.name.endsWith(".tmp") }.forEach { file ->
+                    val relPath = file.relativeTo(files).invariantSeparatorsPath
+                    zip.putNextEntry(ZipEntry("files/$relPath"))
+                    if (relPath == "features/connectors.json") {
+                        zip.write(sanitizeConnectorBackupJson(file.readText()).toByteArray())
+                    } else {
+                        file.inputStream().use { it.copyTo(zip) }
+                    }
+                    zip.closeEntry()
+                    fileCount++
+                }
+            }
+            zip.putNextEntry(ZipEntry("settings.json"))
+            zip.write(exportPrefs(context).toString().toByteArray())
+            zip.closeEntry()
+            zip.putNextEntry(ZipEntry("manifest.json"))
+            zip.write(buildJsonObject {
+                put("app", "Fossistant")
+                put("format", FORMAT)
+                put("createdMs", System.currentTimeMillis())
+                put("filesDir", files.absolutePath)
+                put("chats", chatCount)
+            }.toString().toByteArray())
+            zip.closeEntry()
+        }
+        return Summary(chatCount, attachmentCount, fileCount)
+    }
+
     /** Restores a backup over the current data. The app restarts afterwards to load it. */
-    suspend fun import(context: Context, source: Uri): Result<Summary> = withContext(Dispatchers.IO) {
+    suspend fun import(context: Context, source: Uri, password: String = ""): Result<Summary> = withContext(Dispatchers.IO) {
         runCatching {
             val files = context.filesDir
             val staging = File(context.cacheDir, "restore").apply { deleteRecursively(); mkdirs() }
+            val decryptedTemp = File(context.cacheDir, "restore_dec_${System.currentTimeMillis()}.zip")
             try {
                 context.contentResolver.openInputStream(source)?.use { raw ->
-                    extractZipSafely(raw, staging)
+                    val buffered = BufferedInputStream(raw)
+                    buffered.mark(ENCRYPTED_MAGIC.size)
+                    val header = ByteArray(ENCRYPTED_MAGIC.size)
+                    val readLen = buffered.read(header)
+                    buffered.reset()
+                    if (readLen == ENCRYPTED_MAGIC.size && header.contentEquals(ENCRYPTED_MAGIC)) {
+                        if (password.isBlank()) throw PasswordRequiredException()
+                        decryptStreamToFile(buffered, decryptedTemp, password)
+                        decryptedTemp.inputStream().use { plain -> extractZipSafely(plain, staging) }
+                    } else {
+                        extractZipSafely(buffered, staging)
+                    }
                 } ?: error("Couldn't open the backup file.")
                 val manifest = File(staging, "manifest.json").takeIf { it.exists() }
                     ?.let { json.parseToJsonElement(it.readText()).jsonObject }
@@ -176,6 +225,7 @@ object DataBackup {
                 Summary(chatCount, attachmentCount, fileCount)
             } finally {
                 staging.deleteRecursively()
+                decryptedTemp.delete()
             }
         }
     }
@@ -318,5 +368,98 @@ object DataBackup {
             }
         }
         editor.commit()
+    }
+
+    private fun deriveAesKey(password: String, salt: ByteArray): SecretKeySpec {
+        val spec = PBEKeySpec(password.toCharArray(), salt, PBKDF2_ITERATIONS, 256)
+        val raw = try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
+        return SecretKeySpec(raw, "AES")
+    }
+
+    internal fun encryptFileToStream(sourceFile: File, dest: OutputStream, password: String) {
+        val salt = ByteArray(SALT_BYTES).also { SecureRandom().nextBytes(it) }
+        val iv = ByteArray(IV_BYTES).also { SecureRandom().nextBytes(it) }
+        val key = deriveAesKey(password, salt)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        dest.write(ENCRYPTED_MAGIC)
+        dest.write(salt)
+        dest.write(iv)
+        sourceFile.inputStream().buffered().use { input ->
+            CipherOutputStream(dest, cipher).use { cipherOut ->
+                input.copyTo(cipherOut, bufferSize = 16 * 1024)
+            }
+        }
+    }
+
+    internal fun decryptStreamToFile(input: InputStream, targetFile: File, password: String) {
+        val magic = ByteArray(ENCRYPTED_MAGIC.size)
+        val salt = ByteArray(SALT_BYTES)
+        val iv = ByteArray(IV_BYTES)
+        fun readExact(buf: ByteArray) {
+            var offset = 0
+            while (offset < buf.size) {
+                val read = input.read(buf, offset, buf.size - offset)
+                if (read < 0) error("Backup file is truncated or corrupted.")
+                offset += read
+            }
+        }
+        readExact(magic)
+        require(magic.contentEquals(ENCRYPTED_MAGIC)) { "Unsupported encrypted backup header." }
+        readExact(salt)
+        readExact(iv)
+        val key = deriveAesKey(password, salt)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+        try {
+            FileOutputStream(targetFile).buffered().use { out ->
+                CipherInputStream(input, cipher).use { cipherIn ->
+                    cipherIn.copyTo(out, bufferSize = 16 * 1024)
+                }
+            }
+        } catch (e: java.io.IOException) {
+            if (e.cause is AEADBadTagException) throw WrongPasswordException()
+            throw e
+        } catch (_: AEADBadTagException) {
+            throw WrongPasswordException()
+        }
+    }
+
+    internal fun encryptZipBytes(plainZip: ByteArray, password: String): ByteArray {
+        val salt = ByteArray(SALT_BYTES).also { SecureRandom().nextBytes(it) }
+        val iv = ByteArray(IV_BYTES).also { SecureRandom().nextBytes(it) }
+        val key = deriveAesKey(password, salt)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        val ciphertext = cipher.doFinal(plainZip)
+        return ByteArray(ENCRYPTED_MAGIC.size + SALT_BYTES + IV_BYTES + ciphertext.size).apply {
+            System.arraycopy(ENCRYPTED_MAGIC, 0, this, 0, ENCRYPTED_MAGIC.size)
+            System.arraycopy(salt, 0, this, ENCRYPTED_MAGIC.size, SALT_BYTES)
+            System.arraycopy(iv, 0, this, ENCRYPTED_MAGIC.size + SALT_BYTES, IV_BYTES)
+            System.arraycopy(ciphertext, 0, this, ENCRYPTED_MAGIC.size + SALT_BYTES + IV_BYTES, ciphertext.size)
+        }
+    }
+
+    internal fun decryptZipBytes(encrypted: ByteArray, password: String): ByteArray {
+        val minSize = ENCRYPTED_MAGIC.size + SALT_BYTES + IV_BYTES + 16
+        require(encrypted.size >= minSize) { "Encrypted backup is truncated." }
+        val header = encrypted.copyOfRange(0, ENCRYPTED_MAGIC.size)
+        require(header.contentEquals(ENCRYPTED_MAGIC)) { "Unsupported encrypted backup header." }
+        if (password.isBlank()) throw PasswordRequiredException()
+        val salt = encrypted.copyOfRange(ENCRYPTED_MAGIC.size, ENCRYPTED_MAGIC.size + SALT_BYTES)
+        val iv = encrypted.copyOfRange(ENCRYPTED_MAGIC.size + SALT_BYTES, ENCRYPTED_MAGIC.size + SALT_BYTES + IV_BYTES)
+        val ciphertext = encrypted.copyOfRange(ENCRYPTED_MAGIC.size + SALT_BYTES + IV_BYTES, encrypted.size)
+        val key = deriveAesKey(password, salt)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+        return try {
+            cipher.doFinal(ciphertext)
+        } catch (_: AEADBadTagException) {
+            throw WrongPasswordException()
+        }
     }
 }

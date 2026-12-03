@@ -97,6 +97,15 @@ enum class BlobMoodTheme(
 }
 
 /**
+ * Overall surface brightness / background mode paired with [BlobMoodTheme].
+ */
+enum class AppColorMode(val displayName: String) {
+    DARK("Cosmic Dark"),
+    AMOLED("Pure AMOLED"),
+    LIGHT("Daylight Light")
+}
+
+/**
  * Controls whether the model responds with shorter or longer answers.
  */
 enum class ResponseLengthPreference(

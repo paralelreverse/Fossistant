@@ -49,6 +49,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -82,17 +83,26 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SmartDisplay
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -216,6 +226,8 @@ class MainActivity : ComponentActivity() {
                 var pendingImportModel by remember { mutableStateOf<PrimaryLlmModel?>(null) }
                 var showHardwareAccelerationDialog by remember { mutableStateOf(false) }
                 var showLogsDialog by remember { mutableStateOf(false) }
+                var showStorageDialog by remember { mutableStateOf(false) }
+                var showInspectorDialog by remember { mutableStateOf(false) }
 
                 val documentLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.GetContent()
@@ -259,30 +271,99 @@ class MainActivity : ComponentActivity() {
                     ActivityResultContracts.OpenDocument()
                 ) { uri -> uri?.let { viewModel.attachMediaUri(it, MediaModality.LARGE_TEXT) } }
 
-                // Settings > Export / Import data
+                // Settings > Export / Import data (optional passphrase encryption)
+                var showExportPasswordDialog by remember { mutableStateOf(false) }
+                var exportPasswordInput by remember { mutableStateOf("") }
+                var pendingExportPassword by remember { mutableStateOf("") }
                 val exportLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.CreateDocument("application/zip")
-                ) { uri -> uri?.let { viewModel.exportData(it) } }
+                ) { uri ->
+                    val pwd = pendingExportPassword
+                    pendingExportPassword = ""
+                    uri?.let { viewModel.exportData(it, pwd) }
+                }
+                if (showExportPasswordDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showExportPasswordDialog = false; exportPasswordInput = "" },
+                        containerColor = Color(0xFF101420),
+                        title = { Text("Export backup", color = Color.White, fontWeight = FontWeight.Bold) },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    "Optional password to encrypt the backup with AES-256. Leave blank for a standard .zip.",
+                                    color = Color(0xFFCBD5E1),
+                                    fontSize = 13.sp
+                                )
+                                OutlinedTextField(
+                                    value = exportPasswordInput,
+                                    onValueChange = { exportPasswordInput = it },
+                                    label = { Text("Backup password (optional)") },
+                                    singleLine = true,
+                                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                pendingExportPassword = exportPasswordInput
+                                exportPasswordInput = ""
+                                showExportPasswordDialog = false
+                                val ext = if (pendingExportPassword.isNotBlank()) "fossbak" else "zip"
+                                val date = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+                                exportLauncher.launch("fossistant-backup-$date.$ext")
+                            }) { Text("Choose location", color = Color(0xFFA78BFA)) }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showExportPasswordDialog = false; exportPasswordInput = "" }) {
+                                Text("Cancel", color = Color(0xFF94A3B8))
+                            }
+                        }
+                    )
+                }
                 var pendingImportUri by remember { mutableStateOf<android.net.Uri?>(null) }
+                var importPasswordInput by remember { mutableStateOf("") }
                 val importLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.OpenDocument()
-                ) { uri -> pendingImportUri = uri }
+                ) { uri ->
+                    importPasswordInput = ""
+                    pendingImportUri = uri
+                }
                 pendingImportUri?.let { uri ->
                     AlertDialog(
-                        onDismissRequest = { pendingImportUri = null },
+                        onDismissRequest = { pendingImportUri = null; importPasswordInput = "" },
                         containerColor = Color(0xFF101420),
                         title = { Text("Import data?", color = Color.White, fontWeight = FontWeight.Bold) },
                         text = {
-                            Text(
-                                "Chats, memories, skills, projects, recordings and settings from the backup replace the ones " +
-                                    "on this phone. Models aren't touched. Fossistant restarts afterwards.",
-                                color = Color(0xFFE2E8F0)
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(
+                                    "Chats, memories, skills, projects, recordings and settings from the backup replace the ones " +
+                                        "on this phone. Models aren't touched. Fossistant restarts afterwards.",
+                                    color = Color(0xFFE2E8F0)
+                                )
+                                OutlinedTextField(
+                                    value = importPasswordInput,
+                                    onValueChange = { importPasswordInput = it },
+                                    label = { Text("Password (if encrypted)") },
+                                    singleLine = true,
+                                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
                         },
                         confirmButton = {
-                            TextButton(onClick = { pendingImportUri = null; viewModel.importData(uri) }) { Text("Import", color = Color(0xFFA78BFA)) }
+                            TextButton(onClick = {
+                                val pwd = importPasswordInput
+                                importPasswordInput = ""
+                                pendingImportUri = null
+                                viewModel.importData(uri, pwd)
+                            }) { Text("Import", color = Color(0xFFA78BFA)) }
                         },
-                        dismissButton = { TextButton(onClick = { pendingImportUri = null }) { Text("Cancel", color = Color(0xFF94A3B8)) } }
+                        dismissButton = {
+                            TextButton(onClick = { pendingImportUri = null; importPasswordInput = "" }) {
+                                Text("Cancel", color = Color(0xFF94A3B8))
+                            }
+                        }
                     )
                 }
                 // A crash since the last launch: ask once whether to send the report (opens the email app).
@@ -430,7 +511,15 @@ class MainActivity : ComponentActivity() {
                         },
                         onToggleTemporaryChat = { viewModel.setTemporaryChat(it) },
                         onShowLockedChats = { authenticateForLockedChats { viewModel.setLockedChatsUnlocked(true) } },
-                        onToggleChatLock = { id, locked -> viewModel.setChatLocked(id, locked) },
+                        onToggleChatLock = { id, locked ->
+                            if (locked) {
+                                viewModel.setChatLocked(id, true)
+                            } else {
+                                authenticateForLockedChats { viewModel.setChatLocked(id, false) }
+                            }
+                        },
+                        onRenameChat = { id, title -> viewModel.renameChatSession(id, title) },
+                        onToggleChatPin = { id -> viewModel.toggleChatPinned(id) },
                         onLeaveProject = { viewModel.leaveProject() },
                         onTakePhoto = {
                             // The app declares CAMERA, so Android requires it before handing off to the camera app.
@@ -456,16 +545,38 @@ class MainActivity : ComponentActivity() {
                         onOpenToolsAt = { screen ->
                             org.fossistant.assistant.ui.features.FeaturesActivity.open(this@MainActivity, screen)
                         },
-                        onExportData = {
-                            val day = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
-                            exportLauncher.launch("fossistant-backup-$day.zip")
-                        },
+                        onExportData = { showExportPasswordDialog = true },
                         onImportData = { importLauncher.launch(arrayOf("application/zip", "application/octet-stream")) },
                         onClearAllChats = { viewModel.clearAllChatSessions() },
                         onStartProjectChat = { viewModel.startProjectChat(it) },
                         onToggleMtp = { viewModel.setMtpEnabled(it) },
                         onToggleStrictToolCalls = { viewModel.setStrictToolCalls(it) },
-                        onToggleGemmaVoice = { viewModel.setGemmaVoiceInput(it) }
+                        onToggleGemmaVoice = { viewModel.setGemmaVoiceInput(it) },
+                        onStopGeneration = { viewModel.stopGeneration() },
+                        onRegenerateLast = { viewModel.regenerateLastResponse() },
+                        onEditUserMessage = { id, newText -> viewModel.editAndResendUserMessage(id, newText) },
+                        onConfirmTool = { viewModel.resolvePendingToolConfirmation(true) },
+                        onCancelTool = { viewModel.resolvePendingToolConfirmation(false) },
+                        onSelectColorMode = { viewModel.setColorMode(it) },
+                        onToggleSyncLauncherIcon = { viewModel.toggleSyncLauncherIcon(it) },
+                        onStartModelDownload = { viewModel.startModelDownload() },
+                        onCancelModelDownload = { viewModel.cancelModelDownload() },
+                        onOpenStorageManager = { showStorageDialog = true },
+                        onOpenModelInspector = { showInspectorDialog = true },
+                        onUnloadModel = { viewModel.releaseGemmaFromRamNow() },
+                        onCompressContext = { viewModel.compressChatContext() },
+                        onExportChatPdf = { session ->
+                            lifecycleScope.launch {
+                                org.fossistant.assistant.features.ChatExporter.exportPdf(this@MainActivity, session, uiState.aiName)
+                            }
+                        },
+                        onExportChatMarkdown = { session ->
+                            lifecycleScope.launch {
+                                org.fossistant.assistant.features.ChatExporter.shareMarkdown(this@MainActivity, session, uiState.aiName)
+                            }
+                        },
+                        voiceRmsProvider = viewModel.voiceRmsProvider,
+                        ttsLevelProvider = viewModel.ttsLevelProvider
                     ),
                     onBackFromSettings = {
                         viewModel.setScreenMode(
@@ -529,10 +640,12 @@ class MainActivity : ComponentActivity() {
                         voiceTriggerEnabled = uiState.voiceTriggerEnabled,
                         wakeWordPhrase = uiState.wakeWordPhrase,
                         wakeWordSensitivity = uiState.wakeWordSensitivity,
+                        wakeWordScreenOnOnly = uiState.wakeWordScreenOnOnly,
                         liveMicRmsDb = uiState.backgroundMicRmsDb,
                         isListeningTest = uiState.isListeningVoice,
                         moodTheme = uiState.moodTheme,
                         onToggleEnabled = { viewModel.toggleVoiceTrigger(it) },
+                        onToggleScreenOnOnly = { viewModel.toggleWakeWordScreenOnOnly(it) },
                         onUpdateConfig = { phrase, sens ->
                             viewModel.updateWakeWordConfig(phrase, sens)
                         },
@@ -585,9 +698,13 @@ class MainActivity : ComponentActivity() {
                 if (showCustomizationDialog) {
                     CustomizationDialog(
                         moodTheme = uiState.moodTheme,
+                        colorMode = uiState.colorMode,
+                        syncLauncherIcon = uiState.syncLauncherIconWithTheme,
                         characterPersona = uiState.characterPersona,
                         responseLength = uiState.responseLength,
                         onSelectMoodTheme = { viewModel.updateBlobMoodTheme(it) },
+                        onSelectColorMode = { viewModel.setColorMode(it) },
+                        onToggleSyncLauncherIcon = { viewModel.toggleSyncLauncherIcon(it) },
                         onSelectPersona = { viewModel.updateCharacterAndLength(persona = it) },
                         onSelectResponseLength = { viewModel.updateCharacterAndLength(lengthPref = it) },
                         onPreviewOverlayShortcut = {
@@ -690,11 +807,34 @@ class MainActivity : ComponentActivity() {
                         currentWhisperBackend = uiState.whisperHardwareBackend,
                         currentWhisperModel = uiState.whisperModelChoice,
                         whisperLatencyMs = uiState.whisperLastLatencyMs,
+                        temperature = uiState.generationTemperature,
+                        maxContextTokensCap = uiState.maxContextTokensCap,
+                        autoUnloadDelaySec = uiState.autoUnloadDelaySec,
                         moodTheme = moodTheme,
                         onSelectPrimaryBackend = { viewModel.setPrimaryHardwareBackend(it) },
                         onSelectWhisperBackend = { viewModel.setWhisperHardwareBackend(it) },
                         onSelectWhisperModel = { viewModel.switchWhisperModel(it) },
+                        onChangeTemperature = { viewModel.setGenerationTemperature(it) },
+                        onSelectMaxContextCap = { viewModel.setMaxContextTokensCap(it) },
+                        onSelectAutoUnloadDelay = { viewModel.setAutoUnloadDelaySec(it) },
                         onDismiss = { showHardwareAccelerationDialog = false }
+                    )
+                }
+
+                if (showStorageDialog) {
+                    StorageManagerDialog(
+                        moodTheme = moodTheme,
+                        onDismiss = { showStorageDialog = false }
+                    )
+                }
+
+                if (showInspectorDialog) {
+                    ModelContextInspectorDialog(
+                        uiState = uiState,
+                        onUnloadModel = { viewModel.releaseGemmaFromRamNow() },
+                        onCompressContext = { viewModel.compressChatContext() },
+                        onOpenHardwareSettings = { showHardwareAccelerationDialog = true },
+                        onDismiss = { showInspectorDialog = false }
                     )
                 }
 
@@ -739,11 +879,57 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleOpenChatIntent(intent)
     }
 
     private fun handleOpenChatIntent(intent: Intent?) {
-        val chatId = intent?.getStringExtra(EXTRA_OPEN_CHAT_ID) ?: return
+        if (intent == null) return
+        when (intent.action) {
+            ACTION_QUICK_VOICE -> {
+                intent.action = null
+                viewModel.stopVoiceAndTts()
+                viewModel.setVoiceMutedByUser(false)
+                viewModel.setScreenMode(AppScreenMode.VOICE_MODE)
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    startDictation(viewModel.uiState.value.selectedLanguage)
+                }
+                return
+            }
+            ACTION_TEMP_CHAT -> {
+                intent.action = null
+                viewModel.startNewConversation()
+                viewModel.setTemporaryChat(true)
+                return
+            }
+            ACTION_CAMERA_VISION -> {
+                intent.action = null
+                viewModel.setScreenMode(AppScreenMode.TEXT_CHAT)
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                    viewModel.toggleLiveCamera(true)
+                } else {
+                    viewModel.reportError("Camera permission is needed for Live Camera Vision.")
+                }
+                return
+            }
+            ACTION_RECORD_MEMO -> {
+                intent.action = null
+                org.fossistant.assistant.ui.features.FeaturesActivity.open(this, "RECORDER")
+                return
+            }
+            ACTION_INTERPRETER -> {
+                intent.action = null
+                org.fossistant.assistant.ui.features.FeaturesActivity.open(this, "INTERPRETER")
+                return
+            }
+        }
+        val projectId = intent.getStringExtra(EXTRA_OPEN_PROJECT_ID)
+        if (!projectId.isNullOrBlank()) {
+            intent.removeExtra(EXTRA_OPEN_PROJECT_ID)
+            FossistantApp.pendingProjectChatId = projectId
+            return
+        }
+        val chatId = intent.getStringExtra(EXTRA_OPEN_CHAT_ID) ?: return
         intent.removeExtra(EXTRA_OPEN_CHAT_ID)
         viewModel.openChatById(chatId)
     }
@@ -790,7 +976,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         // A rotation also stops the activity for a moment; only really leaving the app frees the model.
-        if (!isChangingConfigurations) viewModel.onAppBackgrounded()
+        if (!isChangingConfigurations) {
+            viewModel.stopVoiceAndTts()
+            viewModel.onAppBackgrounded()
+        }
         super.onStop()
     }
 
@@ -799,6 +988,11 @@ class MainActivity : ComponentActivity() {
         // In the foreground the microphone foreground service may always start (e.g. after a reboot,
         // when the background start was refused).
         org.fossistant.assistant.service.VoiceWakeWordService.startIfEnabled(this)
+        val sharedAttachments = FossistantApp.pendingSharedAttachments
+        if (sharedAttachments.isNotEmpty()) {
+            FossistantApp.pendingSharedAttachments = emptyList()
+            viewModel.addPendingAttachments(sharedAttachments)
+        }
         FossistantApp.pendingSharedPrompt?.let { prompt ->
             FossistantApp.pendingSharedPrompt = null
             viewModel.sendPrompt(prompt)
@@ -817,8 +1011,17 @@ class MainActivity : ComponentActivity() {
         /** How often voice mode checks that the microphone is still on while nothing is playing. */
         private const val VOICE_MIC_CHECK_MS = 1500L
 
-        /** Opens a saved chat (used by scheduled-task notifications). */
+        /** Opens a saved chat (used by scheduled-task notifications and overlay handoff). */
         const val EXTRA_OPEN_CHAT_ID = "org.fossistant.assistant.OPEN_CHAT_ID"
+
+        /** Opens a project workspace directly (used by Direct Share & launcher shortcuts). */
+        const val EXTRA_OPEN_PROJECT_ID = "org.fossistant.assistant.OPEN_PROJECT_ID"
+
+        const val ACTION_QUICK_VOICE = "org.fossistant.assistant.ACTION_QUICK_VOICE"
+        const val ACTION_TEMP_CHAT = "org.fossistant.assistant.ACTION_TEMP_CHAT"
+        const val ACTION_CAMERA_VISION = "org.fossistant.assistant.ACTION_CAMERA_VISION"
+        const val ACTION_RECORD_MEMO = "org.fossistant.assistant.ACTION_RECORD_MEMO"
+        const val ACTION_INTERPRETER = "org.fossistant.assistant.ACTION_INTERPRETER"
     }
 
     override fun onDestroy() {
@@ -983,6 +1186,8 @@ data class FeatureUiActions(
     val onToggleTemporaryChat: (Boolean) -> Unit = {},
     val onShowLockedChats: () -> Unit = {},
     val onToggleChatLock: (String, Boolean) -> Unit = { _, _ -> },
+    val onRenameChat: (String, String) -> Unit = { _, _ -> },
+    val onToggleChatPin: (String) -> Unit = {},
     val onLeaveProject: () -> Unit = {},
     val onTakePhoto: () -> Unit = {},
     val onPickFiles: () -> Unit = {},
@@ -998,7 +1203,24 @@ data class FeatureUiActions(
     val onToggleGemmaVoice: (Boolean) -> Unit = {},
     val onPickImageModel: (org.fossistant.assistant.model.ImageGenModelChoice) -> Unit = {},
     val onCancelImageDownload: (org.fossistant.assistant.model.ImageGenModelChoice) -> Unit = {},
-    val onDisarmImageGen: () -> Unit = {}
+    val onDisarmImageGen: () -> Unit = {},
+    val onStopGeneration: () -> Unit = {},
+    val onRegenerateLast: () -> Unit = {},
+    val onEditUserMessage: (String, String) -> Unit = { _, _ -> },
+    val onConfirmTool: () -> Unit = {},
+    val onCancelTool: () -> Unit = {},
+    val onSelectColorMode: (org.fossistant.assistant.model.AppColorMode) -> Unit = {},
+    val onToggleSyncLauncherIcon: (Boolean) -> Unit = {},
+    val onStartModelDownload: () -> Unit = {},
+    val onCancelModelDownload: () -> Unit = {},
+    val onOpenStorageManager: () -> Unit = {},
+    val onOpenModelInspector: () -> Unit = {},
+    val onUnloadModel: () -> Unit = {},
+    val onCompressContext: () -> Unit = {},
+    val onExportChatPdf: (PreviousChatSession) -> Unit = {},
+    val onExportChatMarkdown: (PreviousChatSession) -> Unit = {},
+    val voiceRmsProvider: (() -> Float)? = null,
+    val ttsLevelProvider: (() -> Float)? = null
 )
 
 @Composable
@@ -1059,37 +1281,38 @@ fun BiomorphicFossistantApp(
         else -> BlobActivityState.IDLE
     }
 
-    // Turn-taking in Voice Mode: when assistant stops speaking/reasoning, automatically turn mic on
-    LaunchedEffect(
-        uiState.screenMode,
-        uiState.isListeningVoice,
-        uiState.isVoiceMutedByUser,
-        uiState.isTtsSpeaking,
-        uiState.isGenerating,
-        uiState.isReasoning
+    androidx.activity.compose.BackHandler(
+        enabled = uiState.isSideMenuOpen ||
+            showAttachmentMenu ||
+            uiState.screenMode == AppScreenMode.SETTINGS ||
+            uiState.screenMode == AppScreenMode.VOICE_MODE ||
+            uiState.isGenerating ||
+            uiState.isReasoning
     ) {
-        if (uiState.screenMode == AppScreenMode.VOICE_MODE &&
-            !uiState.isVoiceMutedByUser &&
-            !uiState.isTtsSpeaking &&
-            !uiState.isGenerating &&
-            !uiState.isReasoning &&
-            !uiState.isListeningVoice
-        ) {
-            onMicButtonClick()
+        when {
+            uiState.isSideMenuOpen -> onToggleSideMenu(false)
+            showAttachmentMenu -> showAttachmentMenu = false
+            uiState.screenMode == AppScreenMode.SETTINGS -> onBackFromSettings()
+            uiState.screenMode == AppScreenMode.VOICE_MODE -> onHangUp()
+            uiState.isGenerating || uiState.isReasoning -> featureActions.onStopGeneration()
         }
+    }
+
+    val canvasBackground = when (uiState.colorMode) {
+        org.fossistant.assistant.model.AppColorMode.AMOLED -> Brush.verticalGradient(listOf(Color.Black, Color.Black))
+        org.fossistant.assistant.model.AppColorMode.LIGHT -> Brush.verticalGradient(listOf(Color(0xFFF3F6FB), Color(0xFFE6EDF7)))
+        org.fossistant.assistant.model.AppColorMode.DARK -> Brush.radialGradient(
+            colors = listOf(
+                moodTheme.coreNebulaColor.copy(alpha = 0.38f),
+                Color.Black
+            )
+        )
     }
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.radialGradient(
-                    colors = listOf(
-                        moodTheme.coreNebulaColor.copy(alpha = 0.38f),
-                        Color.Black
-                    )
-                )
-            )
+            .background(canvasBackground)
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding()
@@ -1152,6 +1375,8 @@ fun BiomorphicFossistantApp(
                 voiceRmsLevel = uiState.voiceRmsDb,
                 ttsAudioLevel = uiState.ttsAudioLevel,
                 showVoiceConcentricRings = uiState.screenMode == AppScreenMode.VOICE_MODE,
+                voiceRmsProvider = featureActions.voiceRmsProvider,
+                ttsLevelProvider = featureActions.ttsLevelProvider,
                 modifier = Modifier
                     .offset(x = animatedBlobX, y = animatedBlobY)
                     .size(animatedBlobSize)
@@ -1358,7 +1583,24 @@ fun BiomorphicFossistantApp(
                 }
 
                 Column(modifier = Modifier.fillMaxSize()) {
-                    // Top-left Glowing 3-Bar Menu Button + Dynamic AI Name + Active Reasoning status pill
+                    // Top-left Glowing 3-Bar Menu Button + Dynamic AI Name + Live Context Pill / Export / Reasoning
+                    val isLightMode = uiState.colorMode == org.fossistant.assistant.model.AppColorMode.LIGHT
+                    var chatExportMenuOpen by remember { mutableStateOf(false) }
+                    val pillDotColor = when {
+                        uiState.errorMessage != null ||
+                            uiState.gemmaMemoryStatus.contains("Error", ignoreCase = true) ||
+                            uiState.gemmaMemoryStatus.contains("Missing", ignoreCase = true) -> Color(0xFFEF4444)
+                        uiState.isGemmaLoadingMemory -> Color(0xFFF59E0B)
+                        uiState.isGemmaLoadedInRam -> if (uiState.isLlmOnCpu) Color(0xFF3B82F6) else Color(0xFF10B981)
+                        else -> Color(0xFF64748B)
+                    }
+                    val pillText = when {
+                        uiState.isGemmaLoadingMemory -> "Loading"
+                        uiState.gemmaTokPerSec > 0f && uiState.isGemmaLoadedInRam ->
+                            "${if (uiState.isLlmOnCpu) "CPU" else "GPU"} • ${"%.1f".format(java.util.Locale.US, uiState.gemmaTokPerSec)} t/s"
+                        uiState.isGemmaLoadedInRam -> if (uiState.isLlmOnCpu) "CPU" else "GPU"
+                        else -> "Standby"
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1371,34 +1613,113 @@ fun BiomorphicFossistantApp(
                             Spacer(modifier = Modifier.width(12.dp))
                             Text(
                                 text = aiName,
-                                color = Color.White,
+                                color = if (isLightMode) Color(0xFF0F172A) else Color.White,
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
 
-                        if (uiState.isReasoningToggleEnabled) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (uiState.isReasoningToggleEnabled) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(moodTheme.coreNebulaColor.copy(alpha = 0.85f))
+                                        .border(1.dp, moodTheme.secondaryAccent, RoundedCornerShape(14.dp))
+                                        .clickable { onToggleReasoning() }
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Psychology,
+                                        contentDescription = null,
+                                        tint = moodTheme.secondaryAccent,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "Reasoning ON",
+                                        color = moodTheme.secondaryAccent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+
+                            if (uiState.screenMode == AppScreenMode.TEXT_CHAT && uiState.messages.isNotEmpty()) {
+                                Box {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(30.dp)
+                                            .clip(CircleShape)
+                                            .background(if (isLightMode) Color(0xDDF1F5F9) else Color(0xB20D111A))
+                                            .border(0.8.dp, moodTheme.primaryAccent.copy(alpha = 0.35f), CircleShape)
+                                            .clickable { chatExportMenuOpen = true },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Share,
+                                            contentDescription = "Export chat",
+                                            tint = if (isLightMode) moodTheme.primaryAccent else moodTheme.secondaryAccent,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                    androidx.compose.material3.DropdownMenu(
+                                        expanded = chatExportMenuOpen,
+                                        onDismissRequest = { chatExportMenuOpen = false }
+                                    ) {
+                                        val activeTitle = uiState.previousChats
+                                            .firstOrNull { it.id == uiState.currentChatSessionId }?.title
+                                            ?: uiState.messages.firstOrNull { it.isUser }?.text?.trim()?.take(48).orEmpty()
+                                                .ifBlank { "Conversation" }
+                                        val activeSession = PreviousChatSession(
+                                            id = uiState.currentChatSessionId,
+                                            title = activeTitle,
+                                            messages = uiState.messages,
+                                            projectId = uiState.activeProjectId
+                                        )
+                                        androidx.compose.material3.DropdownMenuItem(
+                                            text = { Text("Export chat as PDF") },
+                                            onClick = {
+                                                chatExportMenuOpen = false
+                                                featureActions.onExportChatPdf(activeSession)
+                                            }
+                                        )
+                                        androidx.compose.material3.DropdownMenuItem(
+                                            text = { Text("Export chat as Markdown") },
+                                            onClick = {
+                                                chatExportMenuOpen = false
+                                                featureActions.onExportChatMarkdown(activeSession)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
                             Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(14.dp))
-                                    .background(moodTheme.coreNebulaColor.copy(alpha = 0.85f))
-                                    .border(1.dp, moodTheme.secondaryAccent, RoundedCornerShape(14.dp))
-                                    .clickable { onToggleReasoning() }
-                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    .background(if (isLightMode) Color(0xDDF1F5F9) else Color(0xB20D111A))
+                                    .border(0.8.dp, moodTheme.primaryAccent.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                                    .clickable { featureActions.onOpenModelInspector() }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Psychology,
-                                    contentDescription = null,
-                                    tint = moodTheme.secondaryAccent,
-                                    modifier = Modifier.size(14.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(pillDotColor)
                                 )
-                                Spacer(modifier = Modifier.width(4.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "Reasoning ON",
-                                    color = moodTheme.secondaryAccent,
+                                    text = pillText,
+                                    color = if (isLightMode) Color(0xFF1E293B) else Color(0xFFE2E8F0),
                                     fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold
+                                    fontWeight = FontWeight.Medium
                                 )
                             }
                         }
@@ -1417,6 +1738,70 @@ fun BiomorphicFossistantApp(
                             status = uiState.gemmaMemoryStatus,
                             moodTheme = moodTheme
                         )
+                    }
+
+                    val dlPhase = uiState.modelDownload.phase
+                    val showModelDownloadBanner = dlPhase != org.fossistant.assistant.engine.ModelDownloadManager.Phase.IDLE &&
+                        dlPhase != org.fossistant.assistant.engine.ModelDownloadManager.Phase.DONE ||
+                        (!uiState.isGemmaLoadedInRam && !uiState.isGemmaLoadingMemory &&
+                            uiState.gemmaMemoryStatus.contains("Missing", ignoreCase = true))
+                    AnimatedVisibility(visible = showModelDownloadBanner) {
+                        Row(
+                            modifier = Modifier
+                                .padding(horizontal = 18.dp, vertical = 4.dp)
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color(0xE6111726))
+                                .border(1.dp, moodTheme.secondaryAccent.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = when (dlPhase) {
+                                        org.fossistant.assistant.engine.ModelDownloadManager.Phase.DOWNLOADING ->
+                                            "Downloading ${uiState.modelDownload.label.ifBlank { uiState.primaryModelDisplayName }} (${(uiState.modelDownload.fraction * 100).toInt()}%)"
+                                        org.fossistant.assistant.engine.ModelDownloadManager.Phase.WAITING_FOR_WIFI ->
+                                            "Waiting for Wi-Fi to download models…"
+                                        org.fossistant.assistant.engine.ModelDownloadManager.Phase.VERIFYING ->
+                                            "Verifying downloaded model…"
+                                        org.fossistant.assistant.engine.ModelDownloadManager.Phase.PREPARING ->
+                                            "Preparing model for this device…"
+                                        org.fossistant.assistant.engine.ModelDownloadManager.Phase.ERROR ->
+                                            uiState.modelDownload.error ?: "Model download interrupted"
+                                        else -> "${uiState.primaryModelDisplayName} needs to be downloaded"
+                                    },
+                                    color = Color(0xFFE2E8F0),
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                if (dlPhase == org.fossistant.assistant.engine.ModelDownloadManager.Phase.DOWNLOADING) {
+                                    Spacer(Modifier.height(6.dp))
+                                    LinearProgressIndicator(
+                                        progress = { uiState.modelDownload.fraction },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            val isActiveDownload = dlPhase == org.fossistant.assistant.engine.ModelDownloadManager.Phase.DOWNLOADING ||
+                                dlPhase == org.fossistant.assistant.engine.ModelDownloadManager.Phase.WAITING_FOR_WIFI ||
+                                dlPhase == org.fossistant.assistant.engine.ModelDownloadManager.Phase.VERIFYING
+                            Text(
+                                text = if (isActiveDownload) "Cancel" else "Download",
+                                color = moodTheme.secondaryAccent,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        if (isActiveDownload) featureActions.onCancelModelDownload()
+                                        else featureActions.onStartModelDownload()
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
                     }
 
                     // Project / temporary chat indicator
@@ -1470,17 +1855,68 @@ fun BiomorphicFossistantApp(
                                 BiomorphicChatBubbleRow(
                                     message = msg,
                                     moodTheme = moodTheme,
+                                    isLightSurface = uiState.colorMode == org.fossistant.assistant.model.AppColorMode.LIGHT,
                                     modelDisplayName = uiState.primaryModelDisplayName,
                                     isLastLlmMessage = isLastLlmMessage,
+                                    canRegenerate = isLastLlmMessage && !uiState.isGenerating && !uiState.isReasoning,
+                                    canEdit = msg.isUser && !uiState.isGenerating && !uiState.isReasoning,
                                     onLastLlmPositioned = { centerY ->
                                         lastLlmBubbleCenterYInPx = centerY
                                     },
-                                    onSpeakMessage = onSpeakMessage
+                                    onSpeakMessage = onSpeakMessage,
+                                    onRegenerate = featureActions.onRegenerateLast,
+                                    onEditMessage = { newText -> featureActions.onEditUserMessage(msg.id, newText) },
+                                    onConfirmTool = featureActions.onConfirmTool,
+                                    onCancelTool = featureActions.onCancelTool
                                 )
                             }
                         }
                     } else {
-                        Spacer(modifier = Modifier.weight(1f))
+                        val starterProjects by (FossistantApp.instance?.features?.projects?.items
+                            ?: kotlinx.coroutines.flow.MutableStateFlow(emptyList())).collectAsState()
+                        val chipBg = if (isLightMode) Color(0xE8FFFFFF) else Color(0xCC0D111A)
+                        val chipText = if (isLightMode) Color(0xFF0F172A) else Color(0xFFE2E8F0)
+                        val chipIconTint = if (isLightMode) moodTheme.primaryAccent else moodTheme.secondaryAccent
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.Bottom
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                val starters = buildList {
+                                    add(Triple("Briefing", Icons.Default.Psychology) { onSendPrompt("Give me my daily briefing") })
+                                    add(Triple("Camera", Icons.Default.PhotoCamera) { featureActions.onTakePhoto() })
+                                    add(Triple("Record", Icons.Default.Mic) { featureActions.onOpenToolsAt("RECORDER") })
+                                    add(Triple("Notes", Icons.Default.Description) { featureActions.onOpenToolsAt("NOTES") })
+                                    add(Triple("Research", Icons.Default.TravelExplore) { featureActions.onSetResearchArmed(true) })
+                                    starterProjects.firstOrNull()?.let { proj ->
+                                        add(Triple(proj.name.take(18), Icons.Default.Folder) { featureActions.onStartProjectChat(proj.id) })
+                                    }
+                                }
+                                starters.forEach { (label, icon, onTap) ->
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(18.dp))
+                                            .background(chipBg)
+                                            .border(0.9.dp, moodTheme.primaryAccent.copy(alpha = 0.35f), RoundedCornerShape(18.dp))
+                                            .clickable(onClick = onTap)
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(icon, contentDescription = null, tint = chipIconTint, modifier = Modifier.size(15.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(label, color = chipText, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     // Optional Multimodal Attachment Drawer (when user taps '+')
@@ -1597,6 +2033,7 @@ fun BiomorphicFossistantApp(
                         moodTheme = moodTheme,
                         isReasoningEnabled = uiState.isReasoningToggleEnabled,
                         isListeningVoice = uiState.isListeningVoice,
+                        isBusy = uiState.isGenerating || uiState.isReasoning,
                         statusDotColor = chatStatusDotColor,
                         onInputChange = { newText ->
                             inputText = newText
@@ -1611,6 +2048,7 @@ fun BiomorphicFossistantApp(
                                 showAttachmentMenu = false
                             }
                         },
+                        onStopClick = featureActions.onStopGeneration,
                         onToggleReasoningClick = onToggleReasoning,
                         onMicClick = onMicButtonClick
                     )
@@ -1635,6 +2073,7 @@ fun BiomorphicFossistantApp(
             ) {
                 FrostedSideMenuDrawer(
                     previousChats = uiState.previousChats.filter { !it.locked || uiState.lockedChatsUnlocked },
+                    currentChatSessionId = uiState.currentChatSessionId,
                     lockedHiddenCount = if (uiState.lockedChatsUnlocked) 0 else uiState.previousChats.count { it.locked },
                     isTemporaryChat = uiState.isTemporaryChat,
                     featureActions = featureActions,
@@ -1667,6 +2106,11 @@ private fun GlowingHamburgerButton(
     moodTheme: BlobMoodTheme,
     onClick: () -> Unit
 ) {
+    val barBrush = remember(moodTheme) {
+        Brush.horizontalGradient(
+            colors = listOf(moodTheme.primaryAccent, moodTheme.secondaryAccent)
+        )
+    }
     Box(
         modifier = Modifier
             .size(44.dp)
@@ -1676,13 +2120,10 @@ private fun GlowingHamburgerButton(
         Canvas(modifier = Modifier.size(30.dp, 22.dp)) {
             val barHeight = 3.6.dp.toPx()
             val spacing = (size.height - 3 * barHeight) / 2f
-            val brush = Brush.horizontalGradient(
-                colors = listOf(moodTheme.primaryAccent, moodTheme.secondaryAccent)
-            )
             for (i in 0..2) {
                 val y = i * (barHeight + spacing)
                 drawRoundRect(
-                    brush = brush,
+                    brush = barBrush,
                     topLeft = Offset(0f, y),
                     size = Size(size.width, barHeight),
                     cornerRadius = CornerRadius(barHeight / 2f, barHeight / 2f)
@@ -1819,11 +2260,13 @@ private fun BottomBiomorphicInputBar(
     moodTheme: BlobMoodTheme,
     isReasoningEnabled: Boolean,
     isListeningVoice: Boolean,
+    isBusy: Boolean = false,
     statusDotColor: Color,
     onInputChange: (String) -> Unit,
     showPlusButton: Boolean,
     onPlusClick: () -> Unit,
     onSendClick: () -> Unit,
+    onStopClick: () -> Unit = {},
     onToggleReasoningClick: () -> Unit,
     onMicClick: () -> Unit
 ) {
@@ -1858,11 +2301,11 @@ private fun BottomBiomorphicInputBar(
 
         val focusRequester = remember { FocusRequester() }
 
-        // Center Black Pill with Gradient Border + Inner Paper-Plane Button
+        // Center Black Pill with Gradient Border + Inline Mic + Inner Paper-Plane Send Button
         Row(
             modifier = Modifier
                 .weight(1f)
-                .height(54.dp)
+                .heightIn(min = 54.dp, max = 132.dp)
                 .shadow(16.dp, RoundedCornerShape(27.dp), spotColor = moodTheme.secondaryAccent)
                 .clip(RoundedCornerShape(27.dp))
                 .background(Color(0xEE05070B))
@@ -1873,13 +2316,13 @@ private fun BottomBiomorphicInputBar(
                 ) {
                     focusRequester.requestFocus()
                 }
-                .padding(start = 18.dp, end = 6.dp),
+                .padding(start = 18.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxHeight(),
+                    .padding(vertical = 6.dp),
                 contentAlignment = Alignment.CenterStart
             ) {
                 if (inputText.isEmpty()) {
@@ -1892,10 +2335,12 @@ private fun BottomBiomorphicInputBar(
                 BasicTextField(
                     value = inputText,
                     onValueChange = onInputChange,
-                    singleLine = true,
+                    singleLine = false,
+                    maxLines = 4,
                     textStyle = TextStyle(
                         color = Color.White,
-                        fontSize = 16.sp
+                        fontSize = 16.sp,
+                        lineHeight = 21.sp
                     ),
                     cursorBrush = SolidColor(moodTheme.secondaryAccent),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
@@ -1904,6 +2349,24 @@ private fun BottomBiomorphicInputBar(
                         .fillMaxWidth()
                         .focusRequester(focusRequester)
                 )
+            }
+
+            if (isUserTexting) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onMicClick),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isListeningVoice) Icons.Default.MicOff else Icons.Default.Mic,
+                        contentDescription = "Dictate",
+                        tint = if (isListeningVoice) Color(0xFFEC4899) else Color(0xFF94A3B8),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(4.dp))
             }
 
             // Inner Right Dark Circle with Paper-Plane Send Icon
@@ -1927,65 +2390,91 @@ private fun BottomBiomorphicInputBar(
         }
 
         // Right Circular Button:
-        // When user is texting -> Reasoning Toggle Button (OFF by default).
-        // When text field is empty -> Voice Mode (Mic) Button.
-        // Paired with LLM Status Indicator Dot right on/next to the button
+        // - Busy generating/reasoning -> Stop button
+        // - User texting -> Reasoning Toggle (OFF by default)
+        // - Empty input -> Voice Mode (Mic)
         Box(contentAlignment = Alignment.TopEnd) {
-            if (isUserTexting) {
-                Box(
-                    modifier = Modifier
-                        .size(54.dp)
-                        .shadow(
-                            elevation = if (isReasoningEnabled) 18.dp else 8.dp,
-                            shape = CircleShape,
-                            spotColor = if (isReasoningEnabled) moodTheme.secondaryAccent else moodTheme.primaryAccent
-                        )
-                        .clip(CircleShape)
-                        .background(
-                            if (isReasoningEnabled) {
+            when {
+                isBusy -> {
+                    Box(
+                        modifier = Modifier
+                            .size(54.dp)
+                            .shadow(16.dp, CircleShape, spotColor = Color(0xFFEF4444))
+                            .clip(CircleShape)
+                            .background(
                                 Brush.radialGradient(
-                                    colors = listOf(
-                                        moodTheme.secondaryAccent.copy(alpha = 0.35f),
-                                        moodTheme.coreNebulaColor
-                                    )
+                                    colors = listOf(Color(0xFF7F1D1D), Color(0xFF3F0E13))
                                 )
-                            } else {
-                                Brush.radialGradient(
-                                    colors = listOf(Color(0xCC1E2436), Color(0xDD111522))
-                                )
-                            }
+                            )
+                            .border(1.6.dp, Color(0xFFF87171), CircleShape)
+                            .clickable(onClick = onStopClick),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = androidx.compose.material.icons.Icons.Default.Stop,
+                            contentDescription = "Stop generating",
+                            tint = Color(0xFFFEE2E2),
+                            modifier = Modifier.size(26.dp)
                         )
-                        .border(
-                            width = if (isReasoningEnabled) 2.dp else 1.2.dp,
-                            brush = if (isReasoningEnabled) {
-                                Brush.linearGradient(listOf(moodTheme.secondaryAccent, Color.White))
-                            } else {
-                                borderBrush
-                            },
-                            shape = CircleShape
-                        )
-                        .clickable(onClick = onToggleReasoningClick),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Psychology,
-                        contentDescription = if (isReasoningEnabled) "Reasoning Mode ON" else "Reasoning Mode OFF",
-                        tint = if (isReasoningEnabled) moodTheme.secondaryAccent else Color(0xFF94A3B8),
-                        modifier = Modifier.size(26.dp)
-                    )
+                    }
                 }
-            } else {
-                FrostedCircleIconButton(
-                    size = 54.dp,
-                    moodTheme = moodTheme,
-                    onClick = onMicClick
-                ) {
-                    Icon(
-                        imageVector = if (isListeningVoice) Icons.Default.MicOff else Icons.Default.Mic,
-                        contentDescription = if (isListeningVoice) "Turn Mic Off" else "Voice Mode",
-                        tint = if (isListeningVoice) Color(0xFFEC4899) else moodTheme.secondaryAccent,
-                        modifier = Modifier.size(25.dp)
-                    )
+                isUserTexting -> {
+                    Box(
+                        modifier = Modifier
+                            .size(54.dp)
+                            .shadow(
+                                elevation = if (isReasoningEnabled) 18.dp else 8.dp,
+                                shape = CircleShape,
+                                spotColor = if (isReasoningEnabled) moodTheme.secondaryAccent else moodTheme.primaryAccent
+                            )
+                            .clip(CircleShape)
+                            .background(
+                                if (isReasoningEnabled) {
+                                    Brush.radialGradient(
+                                        colors = listOf(
+                                            moodTheme.secondaryAccent.copy(alpha = 0.35f),
+                                            moodTheme.coreNebulaColor
+                                        )
+                                    )
+                                } else {
+                                    Brush.radialGradient(
+                                        colors = listOf(Color(0xCC1E2436), Color(0xDD111522))
+                                    )
+                                }
+                            )
+                            .border(
+                                width = if (isReasoningEnabled) 2.dp else 1.2.dp,
+                                brush = if (isReasoningEnabled) {
+                                    Brush.linearGradient(listOf(moodTheme.secondaryAccent, Color.White))
+                                } else {
+                                    borderBrush
+                                },
+                                shape = CircleShape
+                            )
+                            .clickable(onClick = onToggleReasoningClick),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Psychology,
+                            contentDescription = if (isReasoningEnabled) "Reasoning Mode ON" else "Reasoning Mode OFF",
+                            tint = if (isReasoningEnabled) moodTheme.secondaryAccent else Color(0xFF94A3B8),
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+                }
+                else -> {
+                    FrostedCircleIconButton(
+                        size = 54.dp,
+                        moodTheme = moodTheme,
+                        onClick = onMicClick
+                    ) {
+                        Icon(
+                            imageVector = if (isListeningVoice) Icons.Default.MicOff else Icons.Default.Mic,
+                            contentDescription = if (isListeningVoice) "Turn Mic Off" else "Voice Mode",
+                            tint = if (isListeningVoice) Color(0xFFEC4899) else moodTheme.secondaryAccent,
+                            modifier = Modifier.size(25.dp)
+                        )
+                    }
                 }
             }
             Box(
@@ -2039,12 +2528,25 @@ private fun FrostedCircleIconButton(
 private fun BiomorphicChatBubbleRow(
     message: ChatMessage,
     moodTheme: BlobMoodTheme,
+    isLightSurface: Boolean = false,
     modelDisplayName: String = "Fossistant",
     isLastLlmMessage: Boolean,
+    canRegenerate: Boolean = false,
+    canEdit: Boolean = false,
     onLastLlmPositioned: (Float) -> Unit,
-    onSpeakMessage: (String) -> Unit
+    onSpeakMessage: (String) -> Unit,
+    onRegenerate: () -> Unit = {},
+    onEditMessage: (String) -> Unit = {},
+    onConfirmTool: () -> Unit = {},
+    onCancelTool: () -> Unit = {}
 ) {
     val isUser = message.isUser
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    var isEditing by remember(message.id) { mutableStateOf(false) }
+    var draftText by remember(message.id, message.text) { mutableStateOf(message.text) }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -2066,35 +2568,41 @@ private fun BiomorphicChatBubbleRow(
             Spacer(modifier = Modifier.width(48.dp))
         }
 
-        val bubbleFill = if (isUser) {
-            Brush.linearGradient(
-                colors = listOf(moodTheme.userBubbleStart, moodTheme.userBubbleEnd)
-            )
-        } else {
-            Brush.linearGradient(
-                colors = listOf(moodTheme.aiBubbleStart, moodTheme.aiBubbleEnd)
-            )
+        val bubbleFill = remember(moodTheme, isLightSurface, isUser) {
+            when {
+                isLightSurface && isUser -> Brush.linearGradient(listOf(Color(0xFFDCEBFF), Color(0xFFCDE1FF)))
+                isLightSurface -> Brush.linearGradient(listOf(Color(0xFFFFFFFF), Color(0xFFF3F6FB)))
+                isUser -> Brush.linearGradient(colors = listOf(moodTheme.userBubbleStart, moodTheme.userBubbleEnd))
+                else -> Brush.linearGradient(colors = listOf(moodTheme.aiBubbleStart, moodTheme.aiBubbleEnd))
+            }
         }
 
-        val bubbleBorder = if (isUser) {
-            Brush.linearGradient(
-                colors = listOf(moodTheme.primaryAccent, moodTheme.tertiaryAccent)
-            )
-        } else {
-            Brush.linearGradient(
-                colors = listOf(moodTheme.secondaryAccent, moodTheme.tertiaryAccent)
-            )
+        val bubbleBorder = remember(moodTheme, isUser) {
+            if (isUser) {
+                Brush.linearGradient(
+                    colors = listOf(moodTheme.primaryAccent, moodTheme.tertiaryAccent)
+                )
+            } else {
+                Brush.linearGradient(
+                    colors = listOf(moodTheme.secondaryAccent, moodTheme.tertiaryAccent)
+                )
+            }
         }
+
+        val bubbleTextColor = if (isLightSurface) Color(0xFF0F172A) else Color(0xFFF8FAFC)
+        val metaTextColor = if (isLightSurface) Color(0xFF475569) else Color(0x9994A3B8)
 
         var isReasoningExpanded by remember(message.id) { mutableStateOf(false) }
         val hasReasoning = !message.reasoningTrace.isNullOrBlank() || message.isReasoningPhase
-        // Pictures, charts, infographics and search photos get a wider bubble.
         val imageAttachments = message.attachments.filter { it.modality == MediaModality.IMAGE }
+        val otherAttachments = message.attachments.filter {
+            it.modality != MediaModality.IMAGE && it.id != "screen_context_live"
+        }
         val hasVisuals = !isUser && org.fossistant.assistant.ui.components.hasToolVisuals(message.toolExecutions)
 
         Column(
             modifier = Modifier
-                .widthIn(max = if (imageAttachments.isNotEmpty() || hasVisuals) 340.dp else 285.dp)
+                .widthIn(max = if (imageAttachments.isNotEmpty() || hasVisuals || isEditing) 340.dp else 292.dp)
                 .shadow(
                     elevation = 12.dp,
                     shape = RoundedCornerShape(20.dp),
@@ -2111,7 +2619,7 @@ private fun BiomorphicChatBubbleRow(
                         .fillMaxWidth()
                         .padding(bottom = 6.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0x66000000))
+                        .background(if (isLightSurface) Color(0x180F172A) else Color(0x66000000))
                         .border(0.8.dp, moodTheme.primaryAccent.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
                         .clickable { isReasoningExpanded = !isReasoningExpanded }
                         .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -2128,14 +2636,14 @@ private fun BiomorphicChatBubbleRow(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = if (message.isReasoningPhase) "Reasoning..." else "Reasoning",
-                            color = moodTheme.secondaryAccent,
+                            color = if (isLightSurface) moodTheme.primaryAccent else moodTheme.secondaryAccent,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
                     Text(
                         text = if (isReasoningExpanded) "▲" else "▼",
-                        color = moodTheme.secondaryAccent,
+                        color = if (isLightSurface) moodTheme.primaryAccent else moodTheme.secondaryAccent,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -2148,14 +2656,14 @@ private fun BiomorphicChatBubbleRow(
                             .replace("<think>", "")
                             .replace("</think>", "")
                             .trim(),
-                        color = Color(0xFFCBD5E1),
+                        color = if (isLightSurface) Color(0xFF334155) else Color(0xFFCBD5E1),
                         fontSize = 11.sp,
                         lineHeight = 15.sp,
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(bottom = 8.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0x55000000))
+                            .background(if (isLightSurface) Color(0x140F172A) else Color(0x55000000))
                             .padding(8.dp)
                     )
                 }
@@ -2164,6 +2672,8 @@ private fun BiomorphicChatBubbleRow(
                 org.fossistant.assistant.ui.components.ToolActivityChips(
                     tools = message.toolExecutions,
                     accent = moodTheme.secondaryAccent,
+                    onConfirmTool = onConfirmTool,
+                    onCancelTool = onCancelTool,
                     modifier = Modifier.padding(bottom = 8.dp)
                 )
                 org.fossistant.assistant.ui.components.ToolVisuals(
@@ -2171,6 +2681,44 @@ private fun BiomorphicChatBubbleRow(
                     accent = moodTheme.secondaryAccent,
                     modifier = Modifier.padding(bottom = 8.dp)
                 )
+            }
+            if (otherAttachments.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    otherAttachments.forEach { att ->
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isLightSurface) Color(0x160F172A) else Color(0x55000000))
+                                .border(0.8.dp, moodTheme.secondaryAccent.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = when (att.modality) {
+                                    MediaModality.AUDIO -> Icons.Default.AudioFile
+                                    MediaModality.VIDEO -> Icons.Default.SmartDisplay
+                                    else -> Icons.Default.Description
+                                },
+                                contentDescription = null,
+                                tint = moodTheme.secondaryAccent,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = att.fileName,
+                                color = bubbleTextColor,
+                                fontSize = 11.5.sp,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
             }
             if (imageAttachments.isNotEmpty()) {
                 org.fossistant.assistant.ui.components.ChatImages(
@@ -2185,16 +2733,72 @@ private fun BiomorphicChatBubbleRow(
             } else {
                 message.text
             }
-            if (visibleMessageText.isNotEmpty() || !hasReasoning) {
-                Text(
+            if (isUser && isEditing) {
+                OutlinedTextField(
+                    value = draftText,
+                    onValueChange = { draftText = it },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = {
+                        isEditing = false
+                        draftText = message.text
+                    }) {
+                        Text("Cancel", color = metaTextColor, fontSize = 12.sp)
+                    }
+                    TextButton(onClick = {
+                        val trimmed = draftText.trim()
+                        isEditing = false
+                        if (trimmed.isNotEmpty() && trimmed != message.text) {
+                            onEditMessage(trimmed)
+                        }
+                    }) {
+                        Text("Send", color = moodTheme.secondaryAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            } else if (visibleMessageText.isNotEmpty() || !hasReasoning) {
+                org.fossistant.assistant.ui.components.MarkdownMessageText(
                     text = visibleMessageText,
-                    color = Color(0xFFF8FAFC),
-                    fontSize = 15.sp,
-                    lineHeight = 21.sp
+                    textColor = bubbleTextColor,
+                    accentColor = if (isLightSurface) moodTheme.primaryAccent else moodTheme.secondaryAccent,
+                    isLightSurface = isLightSurface
                 )
             }
-            if (!isUser) {
-                Spacer(modifier = Modifier.height(4.dp))
+
+            if (isUser && !isEditing && visibleMessageText.isNotBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    BubbleMiniAction(
+                        icon = androidx.compose.material.icons.Icons.Default.ContentCopy,
+                        label = "Copy",
+                        tint = metaTextColor,
+                        onClick = {
+                            clipboard.setText(androidx.compose.ui.text.AnnotatedString(visibleMessageText))
+                        }
+                    )
+                    if (canEdit) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        BubbleMiniAction(
+                            icon = androidx.compose.material.icons.Icons.Default.Edit,
+                            label = "Edit",
+                            tint = metaTextColor,
+                            onClick = {
+                                draftText = message.text
+                                isEditing = true
+                            }
+                        )
+                    }
+                }
+            } else if (!isUser) {
+                Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -2208,22 +2812,96 @@ private fun BiomorphicChatBubbleRow(
                         } else {
                             message.modelName ?: modelDisplayName
                         },
-                        color = Color(0x9994A3B8),
+                        color = metaTextColor,
                         fontSize = 10.sp
                     )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.VolumeUp,
-                            contentDescription = "Read Aloud",
-                            tint = moodTheme.secondaryAccent.copy(alpha = 0.85f),
-                            modifier = Modifier
-                                .size(16.dp)
-                                .clickable { onSpeakMessage(message.text) }
-                        )
+                    if (!message.isStreaming && visibleMessageText.isNotBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            val actionTint = if (isLightSurface) moodTheme.primaryAccent else moodTheme.secondaryAccent.copy(alpha = 0.85f)
+                            BubbleMiniAction(
+                                icon = Icons.AutoMirrored.Filled.VolumeUp,
+                                label = "Read Aloud",
+                                tint = actionTint,
+                                onClick = { onSpeakMessage(visibleMessageText) }
+                            )
+                            BubbleMiniAction(
+                                icon = androidx.compose.material.icons.Icons.Default.ContentCopy,
+                                label = "Copy",
+                                tint = actionTint,
+                                onClick = {
+                                    clipboard.setText(androidx.compose.ui.text.AnnotatedString(visibleMessageText))
+                                }
+                            )
+                            BubbleMiniAction(
+                                icon = androidx.compose.material.icons.Icons.Default.Share,
+                                label = "Share",
+                                tint = actionTint,
+                                onClick = {
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, visibleMessageText)
+                                    }
+                                    context.startActivity(Intent.createChooser(shareIntent, "Share reply"))
+                                }
+                            )
+                            BubbleMiniAction(
+                                icon = androidx.compose.material.icons.Icons.Default.PictureAsPdf,
+                                label = "Save as PDF",
+                                tint = actionTint,
+                                onClick = {
+                                    scope.launch {
+                                        val res = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                            org.fossistant.assistant.features.PdfExporter.export(
+                                                context,
+                                                "Fossistant Reply",
+                                                visibleMessageText
+                                            )
+                                        }
+                                        res.onSuccess { saved ->
+                                            org.fossistant.assistant.features.PdfExporter.open(context, saved.uri)
+                                        }
+                                    }
+                                }
+                            )
+                            if (canRegenerate) {
+                                BubbleMiniAction(
+                                    icon = androidx.compose.material.icons.Icons.Default.Refresh,
+                                    label = "Regenerate",
+                                    tint = actionTint,
+                                    onClick = onRegenerate
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun BubbleMiniAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(32.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(16.dp)
+        )
     }
 }
 
@@ -2233,6 +2911,7 @@ private fun BiomorphicChatBubbleRow(
 @Composable
 private fun FrostedSideMenuDrawer(
     previousChats: List<PreviousChatSession>,
+    currentChatSessionId: String = "",
     lockedHiddenCount: Int = 0,
     isTemporaryChat: Boolean = false,
     featureActions: FeatureUiActions = FeatureUiActions(),
@@ -2245,6 +2924,57 @@ private fun FrostedSideMenuDrawer(
     modifier: Modifier = Modifier
 ) {
     val borderBrush = moodBorderBrush(moodTheme)
+    var searchQuery by remember { mutableStateOf("") }
+    var renamingSession by remember { mutableStateOf<PreviousChatSession?>(null) }
+    var renameInput by remember { mutableStateOf("") }
+    var deletingSession by remember { mutableStateOf<PreviousChatSession?>(null) }
+
+    renamingSession?.let { session ->
+        AlertDialog(
+            onDismissRequest = { renamingSession = null },
+            containerColor = Color(0xFF101420),
+            title = { Text("Rename chat", color = Color.White, fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val title = renameInput.trim()
+                    renamingSession = null
+                    if (title.isNotEmpty()) {
+                        featureActions.onRenameChat(session.id, title)
+                    }
+                }) { Text("Save", color = moodTheme.secondaryAccent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingSession = null }) { Text("Cancel", color = Color(0xFF94A3B8)) }
+            }
+        )
+    }
+
+    deletingSession?.let { session ->
+        AlertDialog(
+            onDismissRequest = { deletingSession = null },
+            containerColor = Color(0xFF101420),
+            title = { Text("Delete chat?", color = Color.White, fontWeight = FontWeight.Bold) },
+            text = { Text("\"${session.title}\" will be deleted permanently.", color = Color(0xFFE2E8F0)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    deletingSession = null
+                    onDeleteChat(session.id)
+                }) { Text("Delete", color = Color(0xFFEF4444)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingSession = null }) { Text("Cancel", color = Color(0xFF94A3B8)) }
+            }
+        )
+    }
+
     Column(
         modifier = modifier
             .shadow(24.dp, RoundedCornerShape(30.dp), spotColor = moodTheme.primaryAccent)
@@ -2278,7 +3008,7 @@ private fun FrostedSideMenuDrawer(
             )
         }
 
-        Spacer(modifier = Modifier.height(18.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         // Temporary chat
         Row(
@@ -2288,10 +3018,10 @@ private fun FrostedSideMenuDrawer(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .height(40.dp)
-                    .clip(RoundedCornerShape(20.dp))
+                    .height(44.dp)
+                    .clip(RoundedCornerShape(22.dp))
                     .background(if (isTemporaryChat) moodTheme.secondaryAccent.copy(alpha = 0.25f) else Color(0xCC111726))
-                    .border(1.2.dp, borderBrush, RoundedCornerShape(20.dp))
+                    .border(1.2.dp, borderBrush, RoundedCornerShape(22.dp))
                     .clickable { featureActions.onToggleTemporaryChat(!isTemporaryChat) },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center
@@ -2302,7 +3032,7 @@ private fun FrostedSideMenuDrawer(
             }
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(16.dp))
 
         // Projects: tap to start a chat inside one
         val projects by (org.fossistant.assistant.FossistantApp.instance?.features?.projects?.items
@@ -2316,16 +3046,19 @@ private fun FrostedSideMenuDrawer(
             Text(
                 text = "+ New",
                 color = moodTheme.secondaryAccent,
-                fontSize = 11.sp,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
-                modifier = Modifier.clickable { featureActions.onOpenToolsAt("PROJECTS") }
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { featureActions.onOpenToolsAt("PROJECTS") }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
             )
         }
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
         if (projects.isEmpty()) {
             Text("No projects yet", color = Color(0xFF64748B), fontSize = 13.sp)
         } else {
-            projects.take(5).forEach { project ->
+            projects.take(4).forEach { project ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2341,7 +3074,7 @@ private fun FrostedSideMenuDrawer(
             }
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -2357,7 +3090,32 @@ private fun FrostedSideMenuDrawer(
             )
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            placeholder = { Text("Search chats…", color = Color(0xFF64748B), fontSize = 13.sp) },
+            leadingIcon = {
+                Icon(
+                    imageVector = androidx.compose.material.icons.Icons.Default.Search,
+                    contentDescription = null,
+                    tint = Color(0xFF94A3B8),
+                    modifier = Modifier.size(18.dp)
+                )
+            },
+            trailingIcon = if (searchQuery.isNotEmpty()) {
+                {
+                    IconButton(onClick = { searchQuery = "" }) {
+                        Icon(Icons.Default.Close, contentDescription = "Clear search", tint = Color(0xFF94A3B8), modifier = Modifier.size(16.dp))
+                    }
+                }
+            } else null,
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
 
         if (lockedHiddenCount > 0) {
             Row(
@@ -2372,10 +3130,23 @@ private fun FrostedSideMenuDrawer(
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Locked chats ($lockedHiddenCount)", color = Color(0xFF94A3B8), fontSize = 13.sp)
             }
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(6.dp))
         }
 
-        if (previousChats.isEmpty()) {
+        val filteredChats = remember(previousChats, searchQuery) {
+            val q = searchQuery.trim()
+            val list = if (q.isEmpty()) {
+                previousChats
+            } else {
+                previousChats.filter { session ->
+                    session.title.contains(q, ignoreCase = true) ||
+                        session.messages.any { it.text.contains(q, ignoreCase = true) }
+                }
+            }
+            list.sortedByDescending { it.pinned }
+        }
+
+        if (filteredChats.isEmpty()) {
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -2383,48 +3154,130 @@ private fun FrostedSideMenuDrawer(
                 contentAlignment = Alignment.CenterStart
             ) {
                 Text(
-                    text = "No previous chats yet.\nStart typing or speaking to begin!",
+                    text = if (searchQuery.isBlank()) {
+                        "No previous chats yet.\nStart typing or speaking to begin!"
+                    } else {
+                        "No chats match \"$searchQuery\"."
+                    },
                     color = Color(0xFF64748B),
                     fontSize = 13.sp,
                     lineHeight = 18.sp
                 )
             }
         } else {
-            Column(
+            LazyColumn(
                 modifier = Modifier
                     .weight(1f)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                previousChats.forEach { session ->
+                items(filteredChats, key = { it.id }) { session ->
+                    val isSelected = session.id == currentChatSessionId
+                    var menuOpen by remember(session.id) { mutableStateOf(false) }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(
+                                if (isSelected) moodTheme.secondaryAccent.copy(alpha = 0.16f) else Color.Transparent
+                            )
                             .clickable { onSelectChat(session) }
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .padding(start = 8.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        if (session.pinned) {
+                            Icon(
+                                imageVector = androidx.compose.material.icons.Icons.Default.PushPin,
+                                contentDescription = "Pinned",
+                                tint = moodTheme.secondaryAccent,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                        }
+                        if (session.locked) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = "Locked",
+                                tint = Color(0xFF94A3B8),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                        }
                         Text(
                             text = session.title,
-                            color = Color(0xFFCBD5E1),
+                            color = if (isSelected) Color.White else Color(0xFFCBD5E1),
                             fontSize = 14.sp,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                             maxLines = 1,
                             modifier = Modifier.weight(1f)
                         )
-                        Icon(
-                            imageVector = Icons.Default.Delete,
-                            contentDescription = "Delete Chat",
-                            tint = Color(0xFF64748B),
-                            modifier = Modifier
-                                .size(18.dp)
-                                .clickable { onDeleteChat(session.id) }
-                        )
+                        Box {
+                            IconButton(
+                                onClick = { menuOpen = true },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = androidx.compose.material.icons.Icons.Default.MoreVert,
+                                    contentDescription = "Chat actions",
+                                    tint = Color(0xFF94A3B8),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            androidx.compose.material3.DropdownMenu(
+                                expanded = menuOpen,
+                                onDismissRequest = { menuOpen = false }
+                            ) {
+                                androidx.compose.material3.DropdownMenuItem(
+                                    text = { Text(if (session.pinned) "Unpin" else "Pin") },
+                                    onClick = {
+                                        menuOpen = false
+                                        featureActions.onToggleChatPin(session.id)
+                                    }
+                                )
+                                androidx.compose.material3.DropdownMenuItem(
+                                    text = { Text("Rename") },
+                                    onClick = {
+                                        menuOpen = false
+                                        renameInput = session.title
+                                        renamingSession = session
+                                    }
+                                )
+                                androidx.compose.material3.DropdownMenuItem(
+                                    text = { Text(if (session.locked) "Unlock" else "Lock") },
+                                    onClick = {
+                                        menuOpen = false
+                                        featureActions.onToggleChatLock(session.id, !session.locked)
+                                    }
+                                )
+                                androidx.compose.material3.DropdownMenuItem(
+                                    text = { Text("Export PDF") },
+                                    onClick = {
+                                        menuOpen = false
+                                        featureActions.onExportChatPdf(session)
+                                    }
+                                )
+                                androidx.compose.material3.DropdownMenuItem(
+                                    text = { Text("Export Markdown") },
+                                    onClick = {
+                                        menuOpen = false
+                                        featureActions.onExportChatMarkdown(session)
+                                    }
+                                )
+                                androidx.compose.material3.DropdownMenuItem(
+                                    text = { Text("Delete", color = Color(0xFFEF4444)) },
+                                    onClick = {
+                                        menuOpen = false
+                                        deletingSession = session
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
+
+        Spacer(modifier = Modifier.height(10.dp))
 
         // Bottom Row: [New Chat] and [⚙ Settings] Pill Buttons
         Row(
@@ -2434,10 +3287,10 @@ private fun FrostedSideMenuDrawer(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .height(44.dp)
-                    .clip(RoundedCornerShape(22.dp))
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(24.dp))
                     .background(Color(0xCC111726))
-                    .border(1.2.dp, borderBrush, RoundedCornerShape(22.dp))
+                    .border(1.2.dp, borderBrush, RoundedCornerShape(24.dp))
                     .clickable(onClick = onNewChat),
                 contentAlignment = Alignment.Center
             ) {
@@ -2447,10 +3300,10 @@ private fun FrostedSideMenuDrawer(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .height(44.dp)
-                    .clip(RoundedCornerShape(22.dp))
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(24.dp))
                     .background(Color(0xCC111726))
-                    .border(1.2.dp, borderBrush, RoundedCornerShape(22.dp))
+                    .border(1.2.dp, borderBrush, RoundedCornerShape(24.dp))
                     .clickable(onClick = onOpenSettings)
                     .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -2470,15 +3323,7 @@ private fun FrostedSideMenuDrawer(
 }
 
 /**
- * Glassmorphic Settings Screen with dedicated submenus for:
- * 1. Voice Profiles (26 Languages, 78 Fast TTS Voices)
- * 2. Voice Trigger / Wake Word Submenu (Custom phrase, sensitivity slider, live mic test meter)
- * 3. Personality & AI Name Submenu (Custom AI Name that changes app title, Persona, Custom instructions, Response length)
- * 4. Customization (Blob Color & App Mood + Dynamic Launcher Icon styles)
- * 5. Integrations
- * 6. Memory
- * 7. Privacy Options
- * 8. Sound & Notifications
+ * Glassmorphic Settings Screen with categorized groups, clear submenu chevrons, and light/dark contrast.
  */
 @Composable
 private fun BiomorphicSettingsScreen(
@@ -2515,56 +3360,68 @@ private fun BiomorphicSettingsScreen(
         )
     }
     val moodTheme = uiState.moodTheme
+    val isLight = uiState.colorMode == org.fossistant.assistant.model.AppColorMode.LIGHT
+    val headerTextColor = if (isLight) Color(0xFF0F172A) else Color.White
+    val sectionColor = if (isLight) Color(0xFF475569) else Color(0xFF94A3B8)
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Header: `< Back` | `Settings` | Exit Icon
+        // Header: `< Back` | `Settings` | Exit Icon (all >= 48dp touch targets)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(bottom = 8.dp),
+                .padding(bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
-                modifier = Modifier.clickable(onClick = onBack),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onBack)
+                    .padding(horizontal = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
                     contentDescription = "Back",
-                    tint = moodTheme.secondaryAccent,
+                    tint = if (isLight) moodTheme.primaryAccent else moodTheme.secondaryAccent,
                     modifier = Modifier.size(26.dp)
                 )
                 Text(
                     text = "Back",
-                    color = Color(0xFFCBD5E1),
+                    color = if (isLight) Color(0xFF334155) else Color(0xFFCBD5E1),
                     fontSize = 16.sp
                 )
             }
 
             Text(
                 text = "Settings",
-                color = Color.White,
+                color = headerTextColor,
                 fontSize = 20.sp,
                 fontWeight = FontWeight.SemiBold
             )
 
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.ExitToApp,
-                contentDescription = "Reset Session",
-                tint = Color(0xFF94A3B8),
-                modifier = Modifier
-                    .size(24.dp)
-                    .clickable(onClick = onResetChat)
-            )
+            IconButton(
+                onClick = onResetChat,
+                modifier = Modifier.size(48.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ExitToApp,
+                    contentDescription = "Reset Session",
+                    tint = if (isLight) Color(0xFF475569) else Color(0xFF94A3B8),
+                    modifier = Modifier.size(24.dp)
+                )
+            }
         }
 
-        // 1. Voice Profiles (26 Languages, 78 Fast TTS Voices - Tap row to choose voice, switch to toggle)
+        SettingsSectionLabel("VOICE & SPEECH", sectionColor)
+
         SettingsGlassRowToggle(
             title = "Voice Profiles (${uiState.selectedVoiceProfile.name})",
             checked = uiState.voiceProfilesEnabled,
@@ -2573,7 +3430,6 @@ private fun BiomorphicSettingsScreen(
             onCheckedChange = onToggleVoiceProfiles
         )
 
-        // 2. Voice Trigger / Wake Word Submenu (Tap row to open Wake Word setup submenu, switch to toggle)
         SettingsGlassRowToggle(
             title = "Voice Trigger (\"${uiState.wakeWordPhrase}\")",
             checked = uiState.voiceTriggerEnabled,
@@ -2582,7 +3438,6 @@ private fun BiomorphicSettingsScreen(
             onCheckedChange = onToggleVoiceTrigger
         )
 
-        // 2b. Duplex Voice Mode vs Turn-by-Turn switch
         SettingsGlassRowToggle(
             title = if (uiState.isVoiceDuplexMode) "Voice Mode: Duplex (Barge-In)" else "Voice Mode: Turn-by-Turn",
             checked = uiState.isVoiceDuplexMode,
@@ -2590,60 +3445,35 @@ private fun BiomorphicSettingsScreen(
             onCheckedChange = onToggleVoiceDuplexMode
         )
 
-        // 2c. Compute cap: keeps the phone usable while a big model runs on the CPU
         SettingsGlassRowToggle(
-            title = if (uiState.limitCompute) "Limit Compute: On (phone stays responsive)" else "Limit Compute: Off (fastest)",
-            checked = uiState.limitCompute,
+            title = "Sound & Notifications",
+            checked = uiState.soundNotificationsEnabled,
             moodTheme = moodTheme,
-            onCheckedChange = onToggleLimitCompute
+            onCheckedChange = onToggleSoundNotifications
         )
 
-        // 2d. MTP speculative decoding (Gemma): switch off to compare speed
-        SettingsGlassRowToggle(
-            title = if (uiState.mtpEnabled) "Speculative Decoding (MTP): On" else "Speculative Decoding (MTP): Off",
-            checked = uiState.mtpEnabled,
-            moodTheme = moodTheme,
-            onCheckedChange = featureActions.onToggleMtp
-        )
+        SettingsSectionLabel("APPEARANCE & PERSONA", sectionColor)
 
-        // 2e. Constrained decoding: Gemma can only write well-formed tool calls (LiteRT-LM, experimental)
-        SettingsGlassRowToggle(
-            title = if (uiState.strictToolCalls) "Strict Tool Calls: On" else "Strict Tool Calls: Off",
-            checked = uiState.strictToolCalls,
-            moodTheme = moodTheme,
-            onCheckedChange = featureActions.onToggleStrictToolCalls
-        )
-
-        // 2f. Experimental: Gemma hears voice prompts itself (no Whisper, no transcript)
-        SettingsGlassRowToggle(
-            title = if (uiState.gemmaVoiceInput) "Gemma Voice Input (Experimental): On" else "Gemma Voice Input (Experimental): Off",
-            checked = uiState.gemmaVoiceInput,
-            moodTheme = moodTheme,
-            onCheckedChange = featureActions.onToggleGemmaVoice
-        )
-
-        // 3. Personality & AI Name Submenu (Change AI Name, App Title, Character Persona & Custom Instructions)
         SettingsGlassRowChevron(
             title = "Personality & AI Name (${uiState.aiName})",
             moodTheme = moodTheme,
             onClick = onOpenPersonalitySettings
         )
 
-        // 4. Customization (Blob Color & App Mood + Dynamic Launcher Icon Style)
         SettingsGlassRowChevron(
-            title = "Blob Color & App Icon (${uiState.moodTheme.displayName})",
+            title = "Blob Color, Theme & Icon (${uiState.moodTheme.displayName} • ${uiState.colorMode.displayName})",
             moodTheme = moodTheme,
             onClick = onOpenCustomization
         )
 
-        // 5. Integrations (17 Google Assistant capabilities & system roles)
         SettingsGlassRowChevron(
             title = "Integrations",
             moodTheme = moodTheme,
             onClick = onOpenIntegrations
         )
 
-        // 6. Hardware Acceleration (GPU & NPU hardware offloading for Whisper STT and Gemma)
+        SettingsSectionLabel("INTELLIGENCE & HARDWARE", sectionColor)
+
         val accelSubtitle = "Whisper: ${uiState.whisperHardwareBackend.shortBadge} • Gemma: ${uiState.primaryHardwareBackend.shortBadge}"
         SettingsGlassRowChevron(
             title = "Hardware Acceleration ($accelSubtitle)",
@@ -2651,23 +3481,50 @@ private fun BiomorphicSettingsScreen(
             onClick = onOpenHardwareAcceleration
         )
 
-        // 6. Memory (Persistent On-Device AI Memory System - Tap row to view/edit facts, switch to toggle)
         SettingsGlassRowToggle(
-            title = "Memory (${uiState.memoryFacts.size} facts)",
+            title = if (uiState.limitCompute) "Limit Compute: On (phone stays responsive)" else "Limit Compute: Off (fastest)",
+            checked = uiState.limitCompute,
+            moodTheme = moodTheme,
+            onCheckedChange = onToggleLimitCompute
+        )
+
+        SettingsGlassRowToggle(
+            title = if (uiState.mtpEnabled) "Speculative Decoding (MTP): On" else "Speculative Decoding (MTP): Off",
+            checked = uiState.mtpEnabled,
+            moodTheme = moodTheme,
+            onCheckedChange = featureActions.onToggleMtp
+        )
+
+        SettingsGlassRowToggle(
+            title = if (uiState.strictToolCalls) "Strict Tool Calls: On" else "Strict Tool Calls: Off",
+            checked = uiState.strictToolCalls,
+            moodTheme = moodTheme,
+            onCheckedChange = featureActions.onToggleStrictToolCalls
+        )
+
+        SettingsGlassRowToggle(
+            title = if (uiState.gemmaVoiceInput) "Gemma Voice Input (Experimental): On" else "Gemma Voice Input (Experimental): Off",
+            checked = uiState.gemmaVoiceInput,
+            moodTheme = moodTheme,
+            onCheckedChange = featureActions.onToggleGemmaVoice
+        )
+
+        SettingsSectionLabel("MEMORY, PRIVACY & BACKUP", sectionColor)
+
+        SettingsGlassRowToggle(
+            title = "Memory & Privacy (${uiState.memoryFacts.size} facts)",
             checked = uiState.aiMemoryEnabled,
             moodTheme = moodTheme,
             onRowClick = onOpenMemoryManager,
             onCheckedChange = onToggleAiMemory
         )
 
-        // 7. Privacy Options
         SettingsGlassRowChevron(
-            title = "Privacy Options",
+            title = "Storage & Downloaded Models",
             moodTheme = moodTheme,
-            onClick = onOpenMemoryManager
+            onClick = featureActions.onOpenStorageManager
         )
 
-        // 7b. Your data: one-file backup (chats, files sent, memories, skills, projects, recordings, settings)
         SettingsGlassRowChevron(
             title = "Export Data (backup file)",
             moodTheme = moodTheme,
@@ -2684,7 +3541,8 @@ private fun BiomorphicSettingsScreen(
             onClick = { confirmDeleteChats = true }
         )
 
-        // 8. System Logs (Crash-resilient 10,000-line circular ring buffer)
+        SettingsSectionLabel("SYSTEM", sectionColor)
+
         SettingsGlassRowChevron(
             title = "Setup & guide (language, models, permissions)",
             moodTheme = moodTheme,
@@ -2695,15 +3553,19 @@ private fun BiomorphicSettingsScreen(
             moodTheme = moodTheme,
             onClick = onOpenLogs
         )
-
-        // 9. Sound & Notifications
-        SettingsGlassRowToggle(
-            title = "Sound & Notifications",
-            checked = uiState.soundNotificationsEnabled,
-            moodTheme = moodTheme,
-            onCheckedChange = onToggleSoundNotifications
-        )
     }
+}
+
+@Composable
+private fun SettingsSectionLabel(title: String, color: Color) {
+    Text(
+        text = title,
+        color = color,
+        fontSize = 11.5.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = 1.1.sp,
+        modifier = Modifier.padding(top = 6.dp, start = 6.dp)
+    )
 }
 
 @Composable
@@ -2717,7 +3579,7 @@ private fun SettingsGlassRowToggle(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(64.dp)
+            .heightIn(min = 64.dp)
             .shadow(12.dp, RoundedCornerShape(22.dp), spotColor = moodTheme.secondaryAccent)
             .clip(RoundedCornerShape(22.dp))
             .background(
@@ -2727,11 +3589,19 @@ private fun SettingsGlassRowToggle(
             )
             .border(1.3.dp, moodBorderBrush(moodTheme), RoundedCornerShape(22.dp))
             .then(if (onRowClick != null) Modifier.clickable(onClick = onRowClick) else Modifier)
-            .padding(horizontal = 20.dp),
+            .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Text(text = title, color = Color.White, fontSize = 15.sp, modifier = Modifier.weight(1f))
+        if (onRowClick != null) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = "Open submenu",
+                tint = Color(0xFF94A3B8),
+                modifier = Modifier.padding(end = 6.dp)
+            )
+        }
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
@@ -2754,7 +3624,7 @@ private fun SettingsGlassRowChevron(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(64.dp)
+            .heightIn(min = 64.dp)
             .shadow(12.dp, RoundedCornerShape(22.dp), spotColor = moodTheme.primaryAccent)
             .clip(RoundedCornerShape(22.dp))
             .background(
@@ -2764,11 +3634,11 @@ private fun SettingsGlassRowChevron(
             )
             .border(1.3.dp, moodBorderBrush(moodTheme), RoundedCornerShape(22.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 20.dp),
+            .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(text = title, color = Color.White, fontSize = 15.sp)
+        Text(text = title, color = Color.White, fontSize = 15.sp, modifier = Modifier.weight(1f))
         Icon(
             imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
             contentDescription = null,
@@ -2833,1247 +3703,4 @@ private fun AttachmentChip(
                 .clickable(onClick = onRemove)
         )
     }
-}
-
-/**
- * Dialog for selecting from the 7 Supported Languages and 21 Fast TTS Voices.
- */
-@Composable
-private fun VoiceProfilesDialog(
-    selectedLanguage: SupportedLanguage,
-    selectedProfile: FastTtsVoiceProfile,
-    onSelectLanguage: (SupportedLanguage) -> Unit,
-    onSelectProfile: (FastTtsVoiceProfile) -> Unit,
-    onPreviewVoice: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val voicesForLang = FastMultilingualTtsEngine.profilesForLanguage(selectedLanguage)
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Color(0xFF101420),
-        title = {
-            Text("Language & Voice", color = Color.White, fontWeight = FontWeight.Bold)
-        },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text(
-                    text = "Language (${SupportedLanguage.entries.size - 1} languages; Automatic detects what you speak):",
-                    color = Color(0xFF94A3B8),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                var languageQuery by remember { mutableStateOf("") }
-                OutlinedTextField(
-                    value = languageQuery,
-                    onValueChange = { languageQuery = it },
-                    placeholder = { Text("Search languages") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                val visibleLanguages = SupportedLanguage.entries.filter {
-                    languageQuery.isBlank() || it.displayName.contains(languageQuery, ignoreCase = true)
-                }
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(190.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xFF161B26))
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    visibleLanguages.forEach { lang ->
-                        val isSelected = lang == selectedLanguage
-                        Text(
-                            text = lang.displayName,
-                            color = if (isSelected) Color(0xFF5EEAD4) else Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(if (isSelected) Color(0xFF312E81) else Color.Transparent)
-                                .clickable { onSelectLanguage(lang) }
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Voice style for ${selectedLanguage.displayName}:",
-                    color = Color(0xFF94A3B8),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-
-                voicesForLang.forEach { profile ->
-                    val isCurrent = profile.id == selectedProfile.id
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (isCurrent) Color(0xFF1E1B4B) else Color(0xFF161B26))
-                            .border(
-                                1.dp,
-                                if (isCurrent) Color(0xFF5EEAD4) else Color(0xFF263042),
-                                RoundedCornerShape(14.dp)
-                            )
-                            .clickable { onSelectProfile(profile) }
-                            .padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(profile.name, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                "${profile.styleDescription} • ${profile.speechRate}x speed",
-                                color = Color(0xFF94A3B8),
-                                fontSize = 11.sp
-                            )
-                        }
-                        if (isCurrent) {
-                            Text("Active", color = Color(0xFF5EEAD4), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-
-                TextButton(onClick = onPreviewVoice) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.VolumeUp,
-                        contentDescription = null,
-                        tint = Color(0xFF5EEAD4),
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Test Selected Fast Voice", color = Color(0xFF5EEAD4))
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Done", color = Color(0xFFA78BFA))
-            }
-        }
-    )
-}
-
-/**
- * Dedicated Wake Word ("Voice Trigger") Submenu in Settings:
- * - Explains clearly how on-device wake word detection works
- * - Lets users toggle Wake Word ON/OFF
- * - Lets users customize the Wake Word Phrase (or pick a preset)
- * - Lets users tune Wake Word Sensitivity (10% - 95%)
- * - Includes a real-time Microphone Level Meter (`dB`) and Test button
- */
-@Composable
-private fun WakeWordSettingsDialog(
-    voiceTriggerEnabled: Boolean,
-    wakeWordPhrase: String,
-    wakeWordSensitivity: Float,
-    liveMicRmsDb: Float,
-    isListeningTest: Boolean,
-    moodTheme: BlobMoodTheme,
-    onToggleEnabled: (Boolean) -> Unit,
-    onUpdateConfig: (String, Float) -> Unit,
-    onTestMic: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    var phraseInput by remember(wakeWordPhrase) { mutableStateOf(wakeWordPhrase) }
-    var sensitivityInput by remember(wakeWordSensitivity) { mutableFloatStateOf(wakeWordSensitivity) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Color(0xFF101420),
-        title = {
-            Text("Voice Trigger (Wake Word Setup)", color = Color.White, fontWeight = FontWeight.Bold)
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .height(430.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text(
-                    text = "When Voice Trigger is enabled, Fossistant listens locally on-device for your wake phrase using Whisper Multilingual without sending audio to the cloud. When detected, it vibrates and opens the Assistant Popup in live voice mode.",
-                    color = Color(0xFFCBD5E1),
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Enable Hands-Free Wake Word",
-                        color = Color.White,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Switch(
-                        checked = voiceTriggerEnabled,
-                        onCheckedChange = onToggleEnabled
-                    )
-                }
-
-                Text(
-                    text = "1. Wake Word Phrase:",
-                    color = moodTheme.secondaryAccent,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                OutlinedTextField(
-                    value = phraseInput,
-                    onValueChange = {
-                        phraseInput = it
-                        onUpdateConfig(it, sensitivityInput)
-                    },
-                    placeholder = { Text("e.g. Hey Fossistant", fontSize = 12.sp) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                // Preset Wake Phrase Chips
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    listOf("Hey Fossistant", "Hey Assistant", "OK Fossistant", "Hey Jarvis", "Computer").forEach { preset ->
-                        val isSelected = phraseInput.equals(preset, ignoreCase = true)
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (isSelected) moodTheme.coreNebulaColor else Color(0xFF1E293B))
-                                .border(
-                                    1.dp,
-                                    if (isSelected) moodTheme.secondaryAccent else Color(0xFF334155),
-                                    RoundedCornerShape(12.dp)
-                                )
-                                .clickable {
-                                    phraseInput = preset
-                                    onUpdateConfig(preset, sensitivityInput)
-                                }
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Text(preset, color = Color.White, fontSize = 11.sp)
-                        }
-                    }
-                }
-
-                Text(
-                    text = "2. Detection Sensitivity: ${(sensitivityInput * 100).toInt()}%",
-                    color = moodTheme.secondaryAccent,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Slider(
-                    value = sensitivityInput,
-                    onValueChange = {
-                        sensitivityInput = it
-                        onUpdateConfig(phraseInput, it)
-                    },
-                    valueRange = 0.15f..0.95f
-                )
-                Text(
-                    text = "Higher sensitivity triggers more easily in quiet rooms; lower sensitivity reduces false triggers in noisy environments.",
-                    color = Color(0xFF94A3B8),
-                    fontSize = 11.sp
-                )
-
-                // Live Microphone Level Meter
-                Text(
-                    text = "3. Live Microphone Signal (${liveMicRmsDb.toInt()} dB):",
-                    color = moodTheme.secondaryAccent,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                LinearProgressIndicator(
-                    progress = { (liveMicRmsDb / 85f).coerceIn(0f, 1f) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(10.dp)
-                        .clip(RoundedCornerShape(5.dp)),
-                    color = moodTheme.secondaryAccent,
-                    trackColor = Color(0xFF1E293B)
-                )
-
-                TextButton(onClick = onTestMic) {
-                    Icon(
-                        imageVector = if (isListeningTest) Icons.Default.MicOff else Icons.Default.Mic,
-                        contentDescription = null,
-                        tint = moodTheme.secondaryAccent,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (isListeningTest) "Stop Microphone Test" else "Test Wake Phrase with Whisper Mic Now",
-                        color = moodTheme.secondaryAccent
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    onUpdateConfig(phraseInput, sensitivityInput)
-                    onDismiss()
-                }
-            ) {
-                Text("Save & Close", color = moodTheme.primaryAccent, fontWeight = FontWeight.Bold)
-            }
-        }
-    )
-}
-
-/**
- * Dedicated Personality & AI Name Submenu in Settings:
- * - Lets users set a custom AI Name (which dynamically updates the App Name/Title, headers, and system prompt)
- * - Lets users select the AI Character Persona
- * - Lets users add custom personality instructions / system behavior notes
- * - Lets users select Response Length (Shorter, Balanced, Longer)
- */
-@Composable
-private fun PersonalityAndIdentityDialog(
-    aiName: String,
-    characterPersona: AiCharacterPersona,
-    customInstructions: String,
-    responseLength: ResponseLengthPreference,
-    moodTheme: BlobMoodTheme,
-    onSave: (String, AiCharacterPersona, String, ResponseLengthPreference) -> Unit,
-    onDismiss: () -> Unit
-) {
-    var nameInput by remember(aiName) { mutableStateOf(aiName) }
-    var selectedPersona by remember(characterPersona) { mutableStateOf(characterPersona) }
-    var customInput by remember(customInstructions) { mutableStateOf(customInstructions) }
-    var selectedLength by remember(responseLength) { mutableStateOf(responseLength) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Color(0xFF101420),
-        title = {
-            Text("Personality & AI Name", color = Color.White, fontWeight = FontWeight.Bold)
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .height(430.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text(
-                    text = "1. AI Name (Updates App Name & Assistant Identity):",
-                    color = moodTheme.secondaryAccent,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                OutlinedTextField(
-                    value = nameInput,
-                    onValueChange = {
-                        nameInput = it
-                        onSave(it, selectedPersona, customInput, selectedLength)
-                    },
-                    placeholder = { Text("e.g. Fossistant, Nova, Jarvis, Aria", fontSize = 12.sp) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Text(
-                    text = "2. AI Character Persona:",
-                    color = moodTheme.secondaryAccent,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                AiCharacterPersona.entries.forEach { persona ->
-                    val isSelected = persona == selectedPersona
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (isSelected) moodTheme.coreNebulaColor else Color(0xFF161B26))
-                            .border(
-                                1.dp,
-                                if (isSelected) moodTheme.primaryAccent else Color(0xFF263042),
-                                RoundedCornerShape(12.dp)
-                            )
-                            .clickable {
-                                selectedPersona = persona
-                                onSave(nameInput, persona, customInput, selectedLength)
-                            }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(persona.displayName, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            Text(persona.systemTraitInstruction, color = Color(0xFF94A3B8), fontSize = 11.sp)
-                        }
-                        if (isSelected) {
-                            Text("✓", color = moodTheme.primaryAccent, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-
-                Text(
-                    text = "3. Custom Personality Instructions:",
-                    color = moodTheme.secondaryAccent,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                OutlinedTextField(
-                    value = customInput,
-                    onValueChange = {
-                        customInput = it
-                        onSave(nameInput, selectedPersona, it, selectedLength)
-                    },
-                    placeholder = {
-                        Text(
-                            "Optional custom traits (e.g. 'Speak like a sci-fi ship AI and call me Captain')",
-                            fontSize = 12.sp
-                        )
-                    },
-                    maxLines = 3,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Text(
-                    text = "4. Response Length:",
-                    color = moodTheme.secondaryAccent,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    ResponseLengthPreference.entries.forEach { pref ->
-                        val isSelected = pref == selectedLength
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (isSelected) moodTheme.coreNebulaColor else Color(0xFF161B26))
-                                .border(
-                                    1.dp,
-                                    if (isSelected) moodTheme.secondaryAccent else Color(0xFF263042),
-                                    RoundedCornerShape(12.dp)
-                                )
-                                .clickable {
-                                    selectedLength = pref
-                                    onSave(nameInput, selectedPersona, customInput, pref)
-                                }
-                                .padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = pref.name.lowercase().replaceFirstChar { it.uppercase() },
-                                color = Color.White,
-                                fontSize = 12.sp
-                            )
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    onSave(nameInput, selectedPersona, customInput, selectedLength)
-                    onDismiss()
-                }
-            ) {
-                Text("Save", color = moodTheme.primaryAccent, fontWeight = FontWeight.Bold)
-            }
-        }
-    )
-}
-
-/**
- * Dialog for customizing:
- * 1. Blob Color, Whole-App Mood & Dynamic Home-Screen App Icon ([BlobMoodTheme])
- * 2. Default Assistant Shortcut Overlay preview
- */
-@Composable
-private fun CustomizationDialog(
-    moodTheme: BlobMoodTheme,
-    characterPersona: AiCharacterPersona,
-    responseLength: ResponseLengthPreference,
-    onSelectMoodTheme: (BlobMoodTheme) -> Unit,
-    onSelectPersona: (AiCharacterPersona) -> Unit,
-    onSelectResponseLength: (ResponseLengthPreference) -> Unit,
-    onPreviewOverlayShortcut: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Color(0xFF101420),
-        title = {
-            Text("Blob Color & App Icon Style", color = Color.White, fontWeight = FontWeight.Bold)
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .height(420.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text(
-                    text = "1. Blob Color & Dynamic App Icon Style (changes both the AI blob mood and your Android Launcher Icon):",
-                    color = moodTheme.secondaryAccent,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                BlobMoodTheme.entries.forEach { theme ->
-                    val isSelected = theme == moodTheme
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (isSelected) theme.coreNebulaColor else Color(0xFF161B26))
-                            .border(
-                                1.2.dp,
-                                if (isSelected) theme.secondaryAccent else Color(0xFF263042),
-                                RoundedCornerShape(12.dp)
-                            )
-                            .clickable { onSelectMoodTheme(theme) }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        Brush.linearGradient(
-                                            listOf(theme.primaryAccent, theme.secondaryAccent)
-                                        )
-                                    )
-                                    .border(1.dp, Color.White.copy(alpha = 0.7f), CircleShape)
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column {
-                                Text(theme.displayName, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                                Text("${theme.moodSubtitle} • Matching App Icon", color = Color(0xFF94A3B8), fontSize = 11.sp)
-                            }
-                        }
-                        if (isSelected) {
-                            Text("✓ Active Icon", color = theme.secondaryAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-
-                TextButton(onClick = onPreviewOverlayShortcut) {
-                    Text("Preview Default Assistant Shortcut Popup UI", color = moodTheme.secondaryAccent)
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Done", color = moodTheme.primaryAccent)
-            }
-        }
-    )
-}
-
-/**
- * Dialog for viewing, adding, and deleting facts in the Persistent On-Device AI Memory System.
- */
-@Composable
-private fun MemoryManagerDialog(
-    aiMemoryEnabled: Boolean,
-    smartRamEvictionEnabled: Boolean,
-    facts: List<MemoryFact>,
-    onToggleAiMemory: (Boolean) -> Unit,
-    onToggleSmartEviction: (Boolean) -> Unit,
-    onAddFact: (String) -> Unit,
-    onRemoveFact: (String) -> Unit,
-    onClearAll: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    var newFactText by remember { mutableStateOf("") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Color(0xFF101420),
-        title = {
-            Text("On-Device AI Memory System", color = Color.White, fontWeight = FontWeight.Bold)
-        },
-        text = {
-            Column(
-                modifier = Modifier.height(380.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("Auto-Remember User Facts", color = Color.White, fontSize = 13.sp)
-                    Switch(checked = aiMemoryEnabled, onCheckedChange = onToggleAiMemory)
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("8GB RAM Smart Eviction", color = Color.White, fontSize = 13.sp)
-                    Switch(checked = smartRamEvictionEnabled, onCheckedChange = onToggleSmartEviction)
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    OutlinedTextField(
-                        value = newFactText,
-                        onValueChange = { newFactText = it },
-                        placeholder = { Text("Add a memory (e.g. I love jazz)", fontSize = 12.sp) },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(
-                        onClick = {
-                            if (newFactText.isNotBlank()) {
-                                onAddFact(newFactText)
-                                newFactText = ""
-                            }
-                        }
-                    ) {
-                        Text("Add", color = Color(0xFF5EEAD4))
-                    }
-                }
-
-                Text(
-                    text = "Stored Memories (${facts.size}):",
-                    color = Color(0xFF94A3B8),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-
-                if (facts.isEmpty()) {
-                    Text(
-                        text = "No memories stored yet. Tell Fossistant \"Remember that...\" or \"My name is...\" in chat, or add one above.",
-                        color = Color(0xFF64748B),
-                        fontSize = 12.sp
-                    )
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(facts, key = { it.id }) { item ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Color(0xFF161B26))
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "• ${item.fact}",
-                                    color = Color(0xFFE2E8F0),
-                                    fontSize = 12.sp,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Icon(
-                                    imageVector = Icons.Default.Delete,
-                                    contentDescription = "Delete Memory",
-                                    tint = Color(0xFFEF4444),
-                                    modifier = Modifier
-                                        .size(18.dp)
-                                        .clickable { onRemoveFact(item.id) }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        dismissButton = {
-            if (facts.isNotEmpty()) {
-                TextButton(onClick = onClearAll) {
-                    Text("Clear All", color = Color(0xFFEF4444))
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Done", color = Color(0xFFA78BFA))
-            }
-        }
-    )
-}
-
-@Composable
-private fun IntegrationsDialog(
-    onRequestDefaultAssistantRole: () -> Unit,
-    onOpenAccessibilitySettings: () -> Unit,
-    onOpenNotificationListenerSettings: () -> Unit,
-    onRunSampleCapability: (String) -> Unit,
-    onOpenHomeAssistant: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Color(0xFF101420),
-        title = {
-            Text("Assistant APIs & 17+ Capabilities", color = Color.White, fontWeight = FontWeight.Bold)
-        },
-        text = {
-            Column(
-                modifier = Modifier.height(340.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                TextButton(onClick = onRequestDefaultAssistantRole) {
-                    Text("1. Set as Default Digital Assistant (ROLE_ASSISTANT)", color = Color(0xFF5EEAD4))
-                }
-                TextButton(onClick = onOpenAccessibilitySettings) {
-                    Text("2. Enable Live Screen Sharing (Accessibility)", color = Color(0xFF5EEAD4))
-                }
-                TextButton(onClick = onOpenNotificationListenerSettings) {
-                    Text("3. Enable Notification Reply & MediaSession Access", color = Color(0xFF5EEAD4))
-                }
-                TextButton(onClick = onOpenHomeAssistant) {
-                    Text("4. Home Assistant (smart home control)", color = Color(0xFF5EEAD4))
-                }
-                Text(
-                    text = "Tap any Google Assistant capability below to test:",
-                    color = Color(0xFF94A3B8),
-                    fontSize = 12.sp
-                )
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    val sampleCommands = listOf(
-                        "Play audiobook Dune",
-                        "Set a music alarm for 7:30 am playing Jazz",
-                        "Show recipe for classic carbonara",
-                        "Start stopwatch",
-                        "Broadcast to family: Dinner is ready!",
-                        "Send an email to alex@example.com saying Let's meet at 3",
-                        "Reschedule dentist appointment to tomorrow at 4pm",
-                        "Start driving mode to Work",
-                        "Schedule a Family Bell",
-                        "Meditate for 10 minutes",
-                        "Start my running workout",
-                        "How did I sleep?",
-                        "Video call Mom",
-                        "How is my commute to work?",
-                        "Check my flight status",
-                        "What is John's contact info?",
-                        "Make a reservation at Olive Garden"
-                    )
-                    items(sampleCommands) { cmd ->
-                        Text(
-                            text = "• \"$cmd\"",
-                            color = Color(0xFFE2E8F0),
-                            fontSize = 13.sp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onRunSampleCapability(cmd) }
-                                .padding(vertical = 4.dp)
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Close", color = Color(0xFFA78BFA))
-            }
-        }
-    )
-}
-
-/** Explains how to get an imported model onto the phone and opens the file picker. */
-@Composable
-private fun ModelImportDialog(
-    model: PrimaryLlmModel,
-    onChooseFile: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Color(0xFF101420),
-        title = { Text("Import ${model.displayName}", color = Color.White, fontWeight = FontWeight.Bold) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    "${model.displayName} (${model.ramBadge}) isn't in this APK. Copy " +
-                        "${model.filename} to the phone once (for example into Downloads) and choose it here. " +
-                        "It's kept across every app update.",
-                    color = Color(0xFFE2E8F0),
-                    fontSize = 13.sp
-                )
-                Text("Source: ${model.sourceUrl}", color = Color(0xFF94A3B8), fontSize = 12.sp)
-                Text(
-                    "Or push it with adb to /sdcard/Android/data/org.fossistant.assistant/files/models/",
-                    color = Color(0xFF94A3B8),
-                    fontSize = 12.sp
-                )
-            }
-        },
-        confirmButton = { TextButton(onClick = onChooseFile) { Text("Choose file", color = Color(0xFFA78BFA)) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = Color(0xFF94A3B8)) } }
-    )
-}
-
-/**
- * Home Assistant connection settings: server address and a long-lived access token
- * (Home Assistant > Profile > Security > Long-lived access tokens).
- */
-@Composable
-private fun HomeAssistantDialog(
-    initialUrl: String,
-    initialToken: String,
-    onTest: suspend (url: String, token: String) -> String,
-    onSave: (url: String, token: String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    var url by remember { mutableStateOf(initialUrl) }
-    var token by remember { mutableStateOf(initialToken) }
-    var status by remember { mutableStateOf<String?>(null) }
-    var testing by remember { mutableStateOf(false) }
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Color(0xFF101420),
-        title = { Text("Home Assistant", color = Color.White, fontWeight = FontWeight.Bold) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    "Lets the assistant control your lights, switches, thermostats, blinds, locks and scenes. " +
-                        "Create a token in Home Assistant under Profile > Security > Long-lived access tokens.",
-                    color = Color(0xFF94A3B8),
-                    fontSize = 12.sp
-                )
-                OutlinedTextField(
-                    value = url,
-                    onValueChange = { url = it; status = null },
-                    label = { Text("Server address") },
-                    placeholder = { Text("http://192.168.1.10:8123") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = token,
-                    onValueChange = { token = it; status = null },
-                    label = { Text("Long-lived access token") },
-                    singleLine = true,
-                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                status?.let { Text(it, color = Color(0xFFE2E8F0), fontSize = 13.sp) }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { onSave(url, token) }) { Text("Save", color = Color(0xFFA78BFA)) }
-        },
-        dismissButton = {
-            Row {
-                TextButton(
-                    enabled = !testing && url.isNotBlank() && token.isNotBlank(),
-                    onClick = {
-                        testing = true
-                        scope.launch {
-                            status = onTest(url, token)
-                            testing = false
-                        }
-                    }
-                ) { Text(if (testing) "Testing…" else "Test connection", color = Color(0xFF5EEAD4)) }
-                TextButton(onClick = onDismiss) { Text("Cancel", color = Color(0xFF94A3B8)) }
-            }
-        }
-    )
-}
-
-@Composable
-private fun HardwareAccelerationDialog(
-    currentPrimaryBackend: HardwareInferenceBackend,
-    primaryModelDisplayName: String,
-    currentWhisperBackend: HardwareInferenceBackend,
-    currentWhisperModel: WhisperModelChoice,
-    whisperLatencyMs: Long,
-    moodTheme: BlobMoodTheme,
-    onSelectPrimaryBackend: (HardwareInferenceBackend) -> Unit,
-    onSelectWhisperBackend: (HardwareInferenceBackend) -> Unit,
-    onSelectWhisperModel: (WhisperModelChoice) -> Unit,
-    onDismiss: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Color(0xFF101420),
-        title = {
-            Text(
-                text = "⚡ Hardware Acceleration",
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                fontSize = 18.sp
-            )
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .height(480.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                // Info banner explaining compute offload
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0x2210B981))
-                        .border(1.dp, Color(0x5510B981), RoundedCornerShape(12.dp))
-                        .padding(10.dp)
-                ) {
-                    Text(
-                        text = "GPU offload uses Vulkan / OpenCL compute shaders with automatic CPU SIMD fallback. Optional NPU acceleration targets Android NNAPI & Tensor TPU.",
-                        color = Color(0xFFE2E8F0),
-                        fontSize = 11.sp,
-                        lineHeight = 15.sp
-                    )
-                }
-
-                // Section 1: Primary AI Model Backend (Gemma 4 E2B)
-                Text(
-                    text = "1. Primary AI Model ($primaryModelDisplayName):",
-                    color = moodTheme.secondaryAccent,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-
-                HardwareInferenceBackend.entries.forEach { backend ->
-                    val isSelected = backend == currentPrimaryBackend
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (isSelected) moodTheme.coreNebulaColor else Color(0xFF161B26))
-                            .border(
-                                1.2.dp,
-                                if (isSelected) moodTheme.secondaryAccent else Color(0xFF263042),
-                                RoundedCornerShape(12.dp)
-                            )
-                            .clickable { onSelectPrimaryBackend(backend) }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = backend.displayName,
-                                color = if (isSelected) Color.White else Color(0xFFCBD5E1),
-                                fontSize = 12.5.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                            )
-                            Text(
-                                text = backend.subtitle,
-                                color = Color(0xFF94A3B8),
-                                fontSize = 10.sp
-                            )
-                        }
-                        if (isSelected) {
-                            Text(
-                                text = "ACTIVE",
-                                color = moodTheme.secondaryAccent,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(4.dp))
-
-                // Section 2: Whisper STT model and backend
-                Text(
-                    text = "2. Whisper Multilingual STT:",
-                    color = moodTheme.secondaryAccent,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-
-                WhisperModelChoice.entries.forEach { model ->
-                    val isSelected = model == currentWhisperModel
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (isSelected) moodTheme.coreNebulaColor else Color(0xFF161B26))
-                            .border(
-                                1.2.dp,
-                                if (isSelected) moodTheme.secondaryAccent else Color(0xFF263042),
-                                RoundedCornerShape(12.dp)
-                            )
-                            .clickable { onSelectWhisperModel(model) }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = model.displayName,
-                                color = if (isSelected) Color.White else Color(0xFFCBD5E1),
-                                fontSize = 12.5.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                            )
-                            Text(
-                                text = model.shortDescription,
-                                color = Color(0xFF94A3B8),
-                                fontSize = 10.sp
-                            )
-                        }
-                        if (isSelected) {
-                            Text(
-                                text = "ACTIVE",
-                                color = moodTheme.secondaryAccent,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                }
-
-                Text(
-                    text = "Whisper runs on:",
-                    color = Color(0xFF94A3B8),
-                    fontSize = 11.sp
-                )
-
-                HardwareInferenceBackend.entries.forEach { backend ->
-                    val isSelected = backend == currentWhisperBackend
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (isSelected) moodTheme.coreNebulaColor else Color(0xFF161B26))
-                            .border(
-                                1.2.dp,
-                                if (isSelected) moodTheme.secondaryAccent else Color(0xFF263042),
-                                RoundedCornerShape(12.dp)
-                            )
-                            .clickable { onSelectWhisperBackend(backend) }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = backend.displayName,
-                                color = if (isSelected) Color.White else Color(0xFFCBD5E1),
-                                fontSize = 12.5.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                            )
-                            Text(
-                                text = backend.subtitle,
-                                color = Color(0xFF94A3B8),
-                                fontSize = 10.sp
-                            )
-                        }
-                        if (isSelected) {
-                            Text(
-                                text = "ACTIVE",
-                                color = moodTheme.secondaryAccent,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(4.dp))
-
-                // Section 3: Live Hardware Telemetry
-                Text(
-                    text = "3. Live Hardware Telemetry:",
-                    color = moodTheme.secondaryAccent,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0xFF0F1522))
-                        .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(12.dp))
-                        .padding(10.dp)
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("Whisper STT Latency:", color = Color(0xFF94A3B8), fontSize = 11.sp)
-                            Text(
-                                text = if (whisperLatencyMs > 0) "${whisperLatencyMs}ms (⚡ Hardware Accelerated)" else "Standby (75MB in RAM)",
-                                color = if (whisperLatencyMs > 0) Color(0xFF10B981) else Color(0xFFCBD5E1),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("Compute Acceleration:", color = Color(0xFF94A3B8), fontSize = 11.sp)
-                            Text("Vulkan / OpenCL / NNAPI", color = Color(0xFF38BDF8), fontSize = 11.sp)
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Close", color = moodTheme.secondaryAccent, fontWeight = FontWeight.Bold)
-            }
-        }
-    )
-}
-
-
-@Composable
-private fun SystemLogsDialog(
-    moodTheme: BlobMoodTheme,
-    onDismiss: () -> Unit
-) {
-    val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
-    val scope = rememberCoroutineScope()
-    var copiedFeedback by remember { mutableStateOf(false) }
-    var refreshTick by remember { mutableIntStateOf(0) }
-    val logLines by produceState<List<String>>(initialValue = emptyList(), refreshTick) {
-        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            org.fossistant.assistant.util.AppLogger.getRecentLogs(1000)
-        }
-    }
-    val lineCount = remember(logLines, refreshTick) {
-        org.fossistant.assistant.util.AppLogger.getLineCount()
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Color(0xFF0D111A),
-        title = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        text = "System Logs & Diagnostics",
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 17.sp
-                    )
-                    Text(
-                        text = "$lineCount / 10,000 lines retained",
-                        color = moodTheme.secondaryAccent,
-                        fontSize = 12.sp
-                    )
-                }
-                TextButton(
-                    onClick = {
-                        scope.launch {
-                            // Binder transactions fail over ~1 MB; copy the newest ~180k chars cleanly.
-                            val boundedLogs = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                val allLogs = org.fossistant.assistant.util.AppLogger.getAllLogsAsText()
-                                if (allLogs.length > 180_000) "...(truncated oldest)...\n" + allLogs.takeLast(180_000) else allLogs
-                            }
-                            clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(boundedLogs))
-                            copiedFeedback = true
-                        }
-                    }
-                ) {
-                    Text(
-                        text = if (copiedFeedback) "Copied!" else "Copy All",
-                        color = if (copiedFeedback) Color(0xFF10B981) else moodTheme.secondaryAccent,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(420.dp)
-            ) {
-                Surface(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(12.dp)),
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color(0xFF080C14)
-                ) {
-                    val listState = rememberLazyListState()
-                    LaunchedEffect(logLines.size) {
-                        if (logLines.isNotEmpty()) {
-                            listState.scrollToItem(logLines.lastIndex)
-                        }
-                    }
-                    if (logLines.isEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(12.dp),
-                            contentAlignment = Alignment.CenterStart
-                        ) {
-                            Text(
-                                text = if (lineCount == 0) "No logs recorded yet." else "Loading logs...",
-                                color = Color(0xFF94A3B8),
-                                fontSize = 11.sp
-                            )
-                        }
-                    } else {
-                        LazyColumn(
-                            state = listState,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(10.dp)
-                        ) {
-                            items(logLines) { line ->
-                                Text(
-                                    text = line,
-                                    style = TextStyle(
-                                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                                        fontSize = 10.5.sp,
-                                        lineHeight = 14.sp,
-                                        color = Color(0xFFCBD5E1)
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                TextButton(
-                    onClick = {
-                        org.fossistant.assistant.util.AppLogger.clear()
-                        refreshTick++
-                    }
-                ) {
-                    Text("Clear Logs", color = Color(0xFFEF4444), fontSize = 13.sp)
-                }
-                TextButton(onClick = onDismiss) {
-                    Text("Close", color = Color.White, fontSize = 13.sp)
-                }
-            }
-        }
-    )
 }

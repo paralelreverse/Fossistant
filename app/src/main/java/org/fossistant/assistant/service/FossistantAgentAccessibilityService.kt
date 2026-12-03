@@ -48,10 +48,14 @@ class FossistantAgentAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow ?: return "No active screen window available."
         val sb = StringBuilder()
         sb.appendLine("Active App: ${root.packageName ?: "unknown"}")
-        var count = 0
+        var collected = 0
+        var visited = 0
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.addLast(root to 0)
 
-        fun visit(node: AccessibilityNodeInfo?) {
-            if (node == null || count >= maxNodes) return
+        while (queue.isNotEmpty() && collected < maxNodes && visited < MAX_TRAVERSAL_NODES) {
+            val (node, depth) = queue.removeFirst()
+            visited++
             val text = node.text?.toString()?.trim()
             val desc = node.contentDescription?.toString()?.trim()
             val hint = node.hintText?.toString()?.trim()
@@ -61,7 +65,7 @@ class FossistantAgentAccessibilityService : AccessibilityService() {
 
             val label = text ?: desc ?: hint
             if (!label.isNullOrEmpty() || isEditable || isClickable) {
-                count++
+                collected++
                 val tag = when {
                     isEditable -> "[InputField/Editable]"
                     isClickable -> "[Button/Clickable]"
@@ -70,19 +74,19 @@ class FossistantAgentAccessibilityService : AccessibilityService() {
                 }
                 sb.appendLine("$tag ${label ?: "(unlabeled)"}")
             }
-            for (i in 0 until node.childCount) {
-                if (count >= maxNodes) break
-                visit(node.getChild(i))
+            if (depth < MAX_TRAVERSAL_DEPTH && collected < maxNodes) {
+                for (i in 0 until node.childCount) {
+                    if (visited + queue.size >= MAX_TRAVERSAL_NODES) break
+                    node.getChild(i)?.let { queue.addLast(it to (depth + 1)) }
+                }
             }
         }
-
-        visit(root)
         return sb.toString().trim()
     }
 
     /**
-     * Finds a node matching [queryText] (case-insensitive) and performs a click on it or its
-     * nearest clickable parent.
+     * Finds a node matching [queryText] (case-insensitive) in a single bounded BFS pass
+     * (preferring exact matches over substring matches) and clicks it or its nearest clickable parent.
      */
     fun clickNodeByText(queryText: String): Boolean {
         if (queryText.isBlank()) return false
@@ -91,7 +95,8 @@ class FossistantAgentAccessibilityService : AccessibilityService() {
 
         fun clickNearestAncestor(start: AccessibilityNodeInfo?): Boolean {
             var current = start
-            while (current != null) {
+            var hops = 0
+            while (current != null && hops++ < MAX_TRAVERSAL_DEPTH) {
                 if (current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                     return true
                 }
@@ -100,52 +105,48 @@ class FossistantAgentAccessibilityService : AccessibilityService() {
             return false
         }
 
-        // 0. Exact label match first, so "OK" never taps "Book" and "Pay" never taps "PayPal".
-        var exactClicked = false
-        fun searchExact(node: AccessibilityNodeInfo?) {
-            if (node == null || exactClicked) return
-            val label = (node.text ?: node.contentDescription ?: node.hintText)?.toString()?.trim()?.lowercase()
-            if (label == cleanQuery && clickNearestAncestor(node)) {
-                exactClicked = true
-                return
-            }
-            for (i in 0 until node.childCount) {
-                if (exactClicked) break
-                searchExact(node.getChild(i))
-            }
-        }
-        searchExact(root)
-        if (exactClicked) return true
+        // Single bounded BFS pass: exact matches click immediately; substring candidates are collected for fallback.
+        val substringCandidates = ArrayList<AccessibilityNodeInfo>(8)
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.addLast(root to 0)
+        var visited = 0
 
-        // 1. Try finding by AccessibilityManager text match
-        val matches = root.findAccessibilityNodeInfosByText(cleanQuery)
-        for (node in matches) {
-            if (clickNearestAncestor(node)) return true
-        }
-
-        // 2. Fallback search through all nodes inspecting text, contentDescription, and hintText
-        var clicked = false
-        fun searchSubstring(node: AccessibilityNodeInfo?) {
-            if (node == null || clicked) return
-            val text = node.text?.toString()?.lowercase()
-            val desc = node.contentDescription?.toString()?.lowercase()
-            val hint = node.hintText?.toString()?.lowercase()
-            if ((text != null && text.contains(cleanQuery)) ||
-                (desc != null && desc.contains(cleanQuery)) ||
-                (hint != null && hint.contains(cleanQuery))
+        while (queue.isNotEmpty() && visited < MAX_TRAVERSAL_NODES) {
+            val (node, depth) = queue.removeFirst()
+            visited++
+            val text = node.text?.toString()?.trim()?.lowercase()
+            val desc = node.contentDescription?.toString()?.trim()?.lowercase()
+            val hint = node.hintText?.toString()?.trim()?.lowercase()
+            val primaryLabel = text ?: desc ?: hint
+            if (primaryLabel == cleanQuery && clickNearestAncestor(node)) {
+                return true
+            }
+            if (substringCandidates.size < 16 && (
+                    (text != null && text.contains(cleanQuery)) ||
+                    (desc != null && desc.contains(cleanQuery)) ||
+                    (hint != null && hint.contains(cleanQuery))
+                )
             ) {
-                if (clickNearestAncestor(node)) {
-                    clicked = true
-                    return
+                substringCandidates.add(node)
+            }
+            if (depth < MAX_TRAVERSAL_DEPTH) {
+                for (i in 0 until node.childCount) {
+                    if (visited + queue.size >= MAX_TRAVERSAL_NODES) break
+                    node.getChild(i)?.let { queue.addLast(it to (depth + 1)) }
                 }
             }
-            for (i in 0 until node.childCount) {
-                if (clicked) break
-                searchSubstring(node.getChild(i))
-            }
         }
-        searchSubstring(root)
-        return clicked
+
+        // Fallback 1: AccessibilityManager indexed text lookup (covers off-tree virtual nodes)
+        val indexedMatches = root.findAccessibilityNodeInfosByText(cleanQuery)
+        for (node in indexedMatches) {
+            if (clickNearestAncestor(node)) return true
+        }
+        // Fallback 2: substring matches discovered during the single BFS pass
+        for (node in substringCandidates) {
+            if (clickNearestAncestor(node)) return true
+        }
+        return false
     }
 
     /**
@@ -158,34 +159,49 @@ class FossistantAgentAccessibilityService : AccessibilityService() {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
 
-        if (!targetField.isNullOrBlank()) {
-            val cleanTarget = targetField.trim().lowercase()
+        val cleanTarget = targetField?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (cleanTarget != null) {
             val matches = root.findAccessibilityNodeInfosByText(targetField)
             for (node in matches) {
                 if (node.isEditable && node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)) {
                     return true
                 }
             }
-            var matchedEditable: AccessibilityNodeInfo? = null
-            fun findMatchingEditable(node: AccessibilityNodeInfo?) {
-                if (node == null || matchedEditable != null) return
-                if (node.isEditable) {
+        }
+
+        // Single bounded BFS to find either a label-matched editable field or the first editable fallback.
+        var matchedEditable: AccessibilityNodeInfo? = null
+        var firstEditable: AccessibilityNodeInfo? = null
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.addLast(root to 0)
+        var visited = 0
+
+        while (queue.isNotEmpty() && visited < MAX_TRAVERSAL_NODES) {
+            val (node, depth) = queue.removeFirst()
+            visited++
+            if (node.isEditable) {
+                if (firstEditable == null) firstEditable = node
+                if (cleanTarget != null && matchedEditable == null) {
                     val label = listOfNotNull(node.text, node.contentDescription, node.hintText)
                         .joinToString(" ").lowercase()
                     if (label.contains(cleanTarget)) {
                         matchedEditable = node
-                        return
+                        break
                     }
+                } else if (cleanTarget == null) {
+                    break
                 }
+            }
+            if (depth < MAX_TRAVERSAL_DEPTH) {
                 for (i in 0 until node.childCount) {
-                    if (matchedEditable != null) break
-                    findMatchingEditable(node.getChild(i))
+                    if (visited + queue.size >= MAX_TRAVERSAL_NODES) break
+                    node.getChild(i)?.let { queue.addLast(it to (depth + 1)) }
                 }
             }
-            findMatchingEditable(root)
-            if (matchedEditable?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments) == true) {
-                return true
-            }
+        }
+
+        if (matchedEditable?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments) == true) {
+            return true
         }
 
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
@@ -193,42 +209,40 @@ class FossistantAgentAccessibilityService : AccessibilityService() {
             return true
         }
 
-        var firstEditable: AccessibilityNodeInfo? = null
-        fun findFirstEditable(node: AccessibilityNodeInfo?) {
-            if (node == null || firstEditable != null) return
-            if (node.isEditable) {
-                firstEditable = node
-                return
-            }
-            for (i in 0 until node.childCount) {
-                if (firstEditable != null) break
-                findFirstEditable(node.getChild(i))
-            }
-        }
-        findFirstEditable(root)
         return firstEditable?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments) ?: false
     }
 
     /**
-     * Scrolls the first scrollable container on the active screen.
+     * Scrolls the first scrollable container on the active screen (bounded BFS).
      */
     fun scrollActiveScreen(forward: Boolean = true): Boolean {
         val root = rootInActiveWindow ?: return false
-        fun findScrollable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-            if (node == null) return null
-            if (node.isScrollable) return node
-            for (i in 0 until node.childCount) {
-                findScrollable(node.getChild(i))?.let { return it }
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.addLast(root to 0)
+        var visited = 0
+        var scrollable: AccessibilityNodeInfo? = null
+
+        while (queue.isNotEmpty() && visited < MAX_TRAVERSAL_NODES) {
+            val (node, depth) = queue.removeFirst()
+            visited++
+            if (node.isScrollable) {
+                scrollable = node
+                break
             }
-            return null
+            if (depth < MAX_TRAVERSAL_DEPTH) {
+                for (i in 0 until node.childCount) {
+                    if (visited + queue.size >= MAX_TRAVERSAL_NODES) break
+                    node.getChild(i)?.let { queue.addLast(it to (depth + 1)) }
+                }
+            }
         }
-        val scrollable = findScrollable(root) ?: return false
+        val target = scrollable ?: return false
         val action = if (forward) {
             AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
         } else {
             AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
         }
-        return scrollable.performAction(action)
+        return target.performAction(action)
     }
 
     /**
@@ -240,7 +254,7 @@ class FossistantAgentAccessibilityService : AccessibilityService() {
         return kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
             takeScreenshot(
                 android.view.Display.DEFAULT_DISPLAY,
-                mainExecutor,
+                screenshotExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
                         val jpeg = runCatching {
@@ -299,36 +313,44 @@ class FossistantAgentAccessibilityService : AccessibilityService() {
      * Tapping the blob triggers [onStop].
      */
     fun showFloatingAgentBlob(onStop: () -> Unit) {
-        if (floatingBlobView != null) return
-        val wm = getSystemService(WINDOW_SERVICE) as? android.view.WindowManager ?: return
-        windowManager = wm
+        val showBlock = Runnable {
+            if (floatingBlobView != null) return@Runnable
+            val wm = getSystemService(WINDOW_SERVICE) as? android.view.WindowManager ?: return@Runnable
+            windowManager = wm
 
-        val density = resources.displayMetrics.density
-        val sizePx = (64 * density).toInt()
+            val density = resources.displayMetrics.density
+            val sizePx = (64 * density).toInt()
 
-        val params = android.view.WindowManager.LayoutParams(
-            sizePx,
-            sizePx,
-            android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            android.graphics.PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = android.view.Gravity.TOP or android.view.Gravity.END
-            x = (16 * density).toInt()
-            y = (42 * density).toInt()
+            val params = android.view.WindowManager.LayoutParams(
+                sizePx,
+                sizePx,
+                android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                android.graphics.PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = android.view.Gravity.TOP or android.view.Gravity.END
+                x = (16 * density).toInt()
+                y = (42 * density).toInt()
+            }
+
+            val blobView = org.fossistant.assistant.ui.components.FloatingAgentBlobView(this) {
+                hideFloatingAgentBlob()
+                onStop()
+            }
+
+            try {
+                wm.addView(blobView, params)
+                floatingBlobView = blobView
+            } catch (e: Exception) {
+                floatingBlobView = null
+                android.util.Log.e("AgentAccessibility", "Failed to add floating agent blob view", e)
+            }
         }
-
-        val blobView = org.fossistant.assistant.ui.components.FloatingAgentBlobView(this) {
-            hideFloatingAgentBlob()
-            onStop()
-        }
-        floatingBlobView = blobView
-
-        try {
-            wm.addView(blobView, params)
-        } catch (e: Exception) {
-            android.util.Log.e("AgentAccessibility", "Failed to add floating agent blob view", e)
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            showBlock.run()
+        } else {
+            android.os.Handler(android.os.Looper.getMainLooper()).post(showBlock)
         }
     }
 
@@ -336,13 +358,20 @@ class FossistantAgentAccessibilityService : AccessibilityService() {
      * Hides and destroys the floating agent blob view.
      */
     fun hideFloatingAgentBlob() {
-        floatingBlobView?.let { view ->
-            try {
-                windowManager?.removeView(view)
-            } catch (e: Exception) {
-                android.util.Log.e("AgentAccessibility", "Failed to remove floating agent blob view", e)
+        val hideBlock = Runnable {
+            floatingBlobView?.let { view ->
+                try {
+                    windowManager?.removeView(view)
+                } catch (e: Exception) {
+                    android.util.Log.e("AgentAccessibility", "Failed to remove floating agent blob view", e)
+                }
+                floatingBlobView = null
             }
-            floatingBlobView = null
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            hideBlock.run()
+        } else {
+            android.os.Handler(android.os.Looper.getMainLooper()).post(hideBlock)
         }
     }
 
@@ -359,6 +388,13 @@ class FossistantAgentAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val MAX_TRAVERSAL_NODES = 600
+        private const val MAX_TRAVERSAL_DEPTH = 32
+
+        private val screenshotExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "Fossistant-Screenshot").apply { isDaemon = true }
+        }
+
         @Volatile
         var activeInstance: FossistantAgentAccessibilityService? = null
             private set

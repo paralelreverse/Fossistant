@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -49,6 +50,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -85,6 +87,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
@@ -259,6 +263,25 @@ class AssistOverlayActivity : ComponentActivity() {
                     viewModel.toggleLiveCamera(false)
                 },
                 onSpeakMessage = { text -> viewModel.speakMessage(text) },
+                onConfirmTool = { viewModel.resolvePendingToolConfirmation(true) },
+                onCancelTool = { viewModel.resolvePendingToolConfirmation(false) },
+                onOpenFullApp = {
+                    val chatId = uiState.currentChatSessionId
+                    viewModel.stopVoiceAndTts()
+                    startActivity(
+                        Intent(this@AssistOverlayActivity, org.fossistant.assistant.ui.MainActivity::class.java).apply {
+                            putExtra(org.fossistant.assistant.ui.MainActivity.EXTRA_OPEN_CHAT_ID, chatId)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        }
+                    )
+                    finish()
+                },
+                onKeyboardToggle = { open ->
+                    if (open) {
+                        viewModel.stopVoiceAndTts()
+                        viewModel.setVoiceMutedByUser(true)
+                    }
+                },
                 onDismissError = { viewModel.dismissError() },
                 onBlobClick = {
                     viewModel.onBlobTapped {
@@ -274,7 +297,9 @@ class AssistOverlayActivity : ComponentActivity() {
                 onDismiss = {
                     viewModel.stopVoiceAndTts()
                     finish()
-                }
+                },
+                voiceRmsProvider = viewModel.voiceRmsProvider,
+                ttsLevelProvider = viewModel.ttsLevelProvider
             )
             }
         }
@@ -370,10 +395,15 @@ fun AssistOverlayScreen(
     onLiveCameraFrameCaptured: (ByteArray) -> Unit,
     onCloseLiveCamera: () -> Unit,
     onSpeakMessage: (String) -> Unit,
+    onConfirmTool: () -> Unit = {},
+    onCancelTool: () -> Unit = {},
+    onOpenFullApp: () -> Unit = {},
     onDismissError: () -> Unit,
     onBlobClick: () -> Unit = {},
     onKeyboardToggle: (Boolean) -> Unit = {},
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    voiceRmsProvider: (() -> Float)? = null,
+    ttsLevelProvider: (() -> Float)? = null
 ) {
     val moodTheme = uiState.moodTheme
     val aiName = uiState.aiName.ifBlank { "Fossistant" }
@@ -381,6 +411,13 @@ fun AssistOverlayScreen(
     var isKeyboardOpen by remember { mutableStateOf(false) }
     var textInput by remember { mutableStateOf("") }
     val keyboardController = LocalSoftwareKeyboardController.current
+    val keyboardFocusRequester = remember { androidx.compose.ui.focus.FocusRequester() }
+    LaunchedEffect(isKeyboardOpen) {
+        if (isKeyboardOpen) {
+            keyboardFocusRequester.requestFocus()
+            keyboardController?.show()
+        }
+    }
 
     val blobSize by animateDpAsState(
         targetValue = when {
@@ -561,6 +598,8 @@ fun AssistOverlayScreen(
                     voiceRmsLevel = uiState.voiceRmsDb,
                     ttsAudioLevel = uiState.ttsAudioLevel,
                     showVoiceConcentricRings = true,
+                    voiceRmsProvider = voiceRmsProvider,
+                    ttsLevelProvider = ttsLevelProvider,
                     modifier = Modifier
                         .size(blobSize)
                         .clickable(
@@ -627,21 +666,38 @@ fun AssistOverlayScreen(
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.VolumeUp,
-                                    contentDescription = "Speak Response",
-                                    tint = moodTheme.secondaryAccent,
-                                    modifier = Modifier
-                                        .size(16.dp)
-                                        .clickable { onSpeakMessage(visiblePopupAnswer) }
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        text = "Full chat",
+                                        color = moodTheme.secondaryAccent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable(onClick = onOpenFullApp)
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                                        contentDescription = "Speak Response",
+                                        tint = moodTheme.secondaryAccent,
+                                        modifier = Modifier
+                                            .size(18.dp)
+                                            .clickable { onSpeakMessage(visiblePopupAnswer) }
+                                    )
+                                }
                             }
                             Spacer(modifier = Modifier.height(6.dp))
                             latestAssistantMessage?.toolExecutions?.takeIf { it.isNotEmpty() }?.let { tools ->
                                 org.fossistant.assistant.ui.components.ToolActivityChips(
                                     tools = tools,
                                     accent = moodTheme.secondaryAccent,
-                                    modifier = Modifier.padding(bottom = 6.dp)
+                                    modifier = Modifier.padding(bottom = 6.dp),
+                                    onConfirmTool = onConfirmTool,
+                                    onCancelTool = onCancelTool
                                 )
                                 org.fossistant.assistant.ui.components.ToolVisuals(
                                     tools = tools,
@@ -649,13 +705,19 @@ fun AssistOverlayScreen(
                                     modifier = Modifier.padding(bottom = 6.dp)
                                 )
                             }
-                            Text(
-                                text = visiblePopupAnswer,
-                                color = Color(0xFFF8FAFC),
-                                fontSize = 14.5.sp,
-                                lineHeight = 19.sp,
-                                maxLines = 8
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 220.dp)
+                                    .verticalScroll(rememberScrollState())
+                            ) {
+                                org.fossistant.assistant.ui.components.MarkdownMessageText(
+                                    text = visiblePopupAnswer,
+                                    textColor = Color(0xFFF8FAFC),
+                                    accentColor = moodTheme.secondaryAccent,
+                                    isLightSurface = false
+                                )
+                            }
                         }
                     }
                 }
@@ -713,7 +775,9 @@ fun AssistOverlayScreen(
                                 unfocusedTextColor = Color.White,
                                 cursorColor = moodTheme.secondaryAccent
                             ),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(keyboardFocusRequester)
                         )
                         IconButton(
                             onClick = {
@@ -785,34 +849,48 @@ fun AssistOverlayScreen(
                                 val strokeWidthPx = 2.dp.toPx()
                                 val halfStroke = strokeWidthPx / 2f
                                 val cornerRadiusPx = 38.dp.toPx()
-                                val topLeftOffset = Offset(halfStroke, halfStroke)
-                                val borderSize = Size(
-                                    width = (size.width - strokeWidthPx).coerceAtLeast(0f),
-                                    height = (size.height - strokeWidthPx).coerceAtLeast(0f)
-                                )
-                                val cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
-                                val strokeStyle = Stroke(width = strokeWidthPx)
                                 val cx = size.width * 0.5f
                                 val cy = size.height * 0.5f
                                 val gradDist = size.width * 0.65f
+                                val borderRect = android.graphics.RectF(
+                                    halfStroke,
+                                    halfStroke,
+                                    (size.width - halfStroke).coerceAtLeast(halfStroke),
+                                    (size.height - halfStroke).coerceAtLeast(halfStroke)
+                                )
+                                val shaderColors = IntArray(rainbowColors.size) { i ->
+                                    android.graphics.Color.argb(
+                                        (rainbowColors[i].alpha * 255f + 0.5f).toInt(),
+                                        (rainbowColors[i].red * 255f + 0.5f).toInt(),
+                                        (rainbowColors[i].green * 255f + 0.5f).toInt(),
+                                        (rainbowColors[i].blue * 255f + 0.5f).toInt()
+                                    )
+                                }
+                                val shader = android.graphics.LinearGradient(
+                                    cx - gradDist, cy,
+                                    cx + gradDist, cy,
+                                    shaderColors,
+                                    null,
+                                    android.graphics.Shader.TileMode.CLAMP
+                                )
+                                val shaderMatrix = android.graphics.Matrix()
+                                val borderPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                                    style = android.graphics.Paint.Style.STROKE
+                                    strokeWidth = strokeWidthPx
+                                    this.shader = shader
+                                }
                                 onDrawWithContent {
                                     drawContent()
-                                    val angleDeg = rainbowAngleState.value
-                                    val rad = angleDeg * (Math.PI / 180.0)
-                                    val cosA = kotlin.math.cos(rad).toFloat()
-                                    val sinA = kotlin.math.sin(rad).toFloat()
-                                    val brush = Brush.linearGradient(
-                                        colors = rainbowColors,
-                                        start = Offset(cx - cosA * gradDist, cy - sinA * gradDist),
-                                        end = Offset(cx + cosA * gradDist, cy + sinA * gradDist)
-                                    )
-                                    drawRoundRect(
-                                        brush = brush,
-                                        topLeft = topLeftOffset,
-                                        size = borderSize,
-                                        cornerRadius = cornerRadius,
-                                        style = strokeStyle
-                                    )
+                                    shaderMatrix.setRotate(rainbowAngleState.value, cx, cy)
+                                    shader.setLocalMatrix(shaderMatrix)
+                                    drawIntoCanvas { canvas ->
+                                        canvas.nativeCanvas.drawRoundRect(
+                                            borderRect,
+                                            cornerRadiusPx,
+                                            cornerRadiusPx,
+                                            borderPaint
+                                        )
+                                    }
                                 }
                             }
                             .padding(horizontal = 10.dp, vertical = 10.dp),

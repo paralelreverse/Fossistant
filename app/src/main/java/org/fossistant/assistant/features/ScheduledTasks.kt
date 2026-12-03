@@ -157,7 +157,22 @@ class TaskBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action
         if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
-        TaskScheduler.scheduleAll(context)
+        val appContext = context.applicationContext
+        val pendingResult = goAsync()
+        val scope = FossistantApp.instance?.appScope
+        if (scope != null) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    FossistantApp.instance?.features?.tasks?.loadIfNeeded()
+                    TaskScheduler.scheduleAll(appContext)
+                } finally {
+                    pendingResult.finish()
+                }
+            }
+        } else {
+            runCatching { TaskScheduler.scheduleAll(appContext) }
+            pendingResult.finish()
+        }
     }
 }
 
@@ -177,10 +192,20 @@ class TaskRunnerService : Service() {
             .setSmallIcon(R.drawable.ic_tile_assistant)
             .setContentTitle("Running a scheduled task")
             .build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        val fgOk = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (t: Throwable) {
+            org.fossistant.assistant.util.AppLogger.w("TaskRunner", "Foreground start refused: ${t.message}")
+            false
+        }
+        if (!fgOk) {
+            stopSelf()
+            return START_NOT_STICKY
         }
         intent?.getStringExtra(EXTRA_TASK_ID)?.let { queue.addLast(it) }
         if (!running) {
@@ -199,17 +224,50 @@ class TaskRunnerService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        org.fossistant.assistant.util.AppLogger.w("TaskRunner", "Foreground service timeout reached (type=$fgsType); stopping cleanly")
+        scope.cancel()
+        running = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
     private suspend fun runTask(taskId: String) {
         val app = FossistantApp.instance ?: return
+        app.features.tasks.loadIfNeeded()
         val store = app.features.tasks
         val task = store.get(taskId) ?: return
         org.fossistant.assistant.util.AppLogger.i("TaskRunner", "Running scheduled task '${task.title}'")
-        val result = app.gemmaEngine.completeOnce(
-            instructions = TaskScheduler.TASK_INSTRUCTIONS,
-            input = task.instruction,
-            withTools = true,
-            maxTokens = 1024
-        ) ?: "The task couldn't run: ${app.gemmaEngine.lastEngineError ?: "the model isn't available."}"
+        val pm = getSystemService(android.os.PowerManager::class.java)
+        val wakeLock = runCatching {
+            pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "Fossistant:TaskRunner")?.apply {
+                setReferenceCounted(false)
+                acquire(3 * 60_000L)
+            }
+        }.getOrNull()
+        val result = try {
+            if (task.instruction.startsWith("Family Bell: Media Alarm '")) {
+                val mediaQuery = task.instruction.removePrefix("Family Bell: Media Alarm '").substringBeforeLast("'").trim()
+                val playResult = app.toolExecutor.execute(
+                    org.fossistant.assistant.model.ToolCallRequest(
+                        "play_music",
+                        mapOf("query" to mediaQuery.ifBlank { "Music" })
+                    )
+                ).summary
+                "Media alarm triggered: $playResult"
+            } else if (task.instruction.startsWith("Family Bell:")) {
+                task.instruction.removePrefix("Family Bell:").trim().ifBlank { task.title }
+            } else {
+                app.gemmaEngine.completeOnce(
+                    instructions = TaskScheduler.TASK_INSTRUCTIONS,
+                    input = task.instruction,
+                    withTools = true,
+                    maxTokens = 1024
+                ) ?: "The task couldn't run: ${app.gemmaEngine.lastEngineError ?: "the model isn't available."}"
+            }
+        } finally {
+            if (wakeLock?.isHeld == true) runCatching { wakeLock.release() }
+        }
         store.upsert(
             task.copy(
                 lastRunMs = System.currentTimeMillis(),

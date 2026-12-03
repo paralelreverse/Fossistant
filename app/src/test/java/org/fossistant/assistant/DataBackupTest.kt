@@ -98,6 +98,28 @@ class DataBackupTest {
         assertEquals("", sanitized["token"]!!.jsonPrimitive.content)
     }
 
+    @Test
+    fun encryptedBackupRoundTripsAndRejectsMissingOrWrongPassword() {
+        val plainZip = buildZip("manifest.json" to """{"app":"Fossistant","chats":2}""".toByteArray())
+        val encrypted = DataBackup.encryptZipBytes(plainZip, "correct-horse-battery")
+        assertTrue(encrypted.copyOfRange(0, 8).contentEquals("FOSSBAK1".toByteArray(Charsets.US_ASCII)))
+        assertTrue(DataBackup.decryptZipBytes(encrypted, "correct-horse-battery").contentEquals(plainZip))
+
+        try {
+            DataBackup.decryptZipBytes(encrypted, "")
+            fail("Expected PasswordRequiredException")
+        } catch (_: DataBackup.PasswordRequiredException) {
+            // Expected
+        }
+
+        try {
+            DataBackup.decryptZipBytes(encrypted, "wrong-password")
+            fail("Expected WrongPasswordException")
+        } catch (_: DataBackup.WrongPasswordException) {
+            // Expected
+        }
+    }
+
     private fun buildZip(vararg entries: Pair<String, ByteArray>): ByteArray {
         val bos = ByteArrayOutputStream()
         ZipOutputStream(bos).use { zip ->
