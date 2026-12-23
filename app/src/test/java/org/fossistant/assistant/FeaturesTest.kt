@@ -109,7 +109,7 @@ class FeaturesTest {
         assertEquals(listOf("Why?"), DeepResearch.parseQueries(null, "Why?"))
         assertEquals(
             "https://example.com/a?b=1",
-            DeepResearch.resolveDuckDuckGoUrl("//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1&rut=x")
+            org.fossistant.assistant.tools.DeviceAndWebToolExecutor.resolveDuckDuckGoUrl("//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1&rut=x")
         )
         val report = DeepResearch.withSourceList("Answer [1].", listOf(DeepResearch.Source(1, "Example", "https://example.com")))
         assertTrue(report.endsWith("[1] Example — https://example.com"))

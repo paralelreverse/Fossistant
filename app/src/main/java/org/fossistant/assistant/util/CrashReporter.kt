@@ -21,8 +21,8 @@ import java.util.Locale
  *
  * Catches Kotlin/Java crashes directly and, on Android 11+, also native crashes (LiteRT,
  * whisper.cpp, stable-diffusion.cpp) and freezes ("app not responding") from Android's exit records.
- * The address comes from the build: `-PcrashReportEmail=you@example.com`; without one, Send shares the
- * report through any app.
+ * Reports are addressed to the project mailbox [REPORT_EMAIL]; it is fixed here, not taken from the build, so no
+ * build can send reports to anyone else's address.
  */
 object CrashReporter {
 
@@ -31,7 +31,8 @@ object CrashReporter {
     private const val KEY_LAST_EXIT_SEEN = "last_exit_seen_ms"
     private const val LOG_LINES = 60
 
-    val email: String get() = BuildConfig.CRASH_REPORT_EMAIL
+    /** The project's public bug-report mailbox. */
+    const val REPORT_EMAIL = "fossistant@tutamail.com"
 
     /** Called from the uncaught-exception handler: writes the report synchronously before the process dies. */
     fun recordJavaCrash(context: Context, thread: Thread, throwable: Throwable) {
@@ -63,25 +64,28 @@ object CrashReporter {
             .putLong(KEY_LAST_EXIT_SEEN, System.currentTimeMillis()).apply()
     }
 
-    /** The email (or, without a configured address, share) intent for [report]. */
-    fun sendIntent(report: String): Intent {
+    /**
+     * Opens the user's email app with [report] addressed to [REPORT_EMAIL]. Without an email app, the share sheet
+     * offers any app, with the address at the top of the text.
+     */
+    fun send(context: Context, report: String) {
         val subject = "Fossistant crash report (${BuildConfig.VERSION_NAME})"
         // Email apps cut very long mailto bodies; the stack trace and recent log fit well under this.
         val body = report.take(15_000)
-        return if (email.isNotBlank()) {
-            Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:")).apply {
-                putExtra(Intent.EXTRA_EMAIL, arrayOf(email))
-                putExtra(Intent.EXTRA_SUBJECT, subject)
-                putExtra(Intent.EXTRA_TEXT, body)
+        val email = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:")).apply {
+            putExtra(Intent.EXTRA_EMAIL, arrayOf(REPORT_EMAIL))
+            putExtra(Intent.EXTRA_SUBJECT, subject)
+            putExtra(Intent.EXTRA_TEXT, body)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(email) }.onFailure {
+            val share = Intent(Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(Intent.EXTRA_SUBJECT, subject)
+                .putExtra(Intent.EXTRA_TEXT, "To: $REPORT_EMAIL\n\n$body")
+            runCatching {
+                context.startActivity(Intent.createChooser(share, "Send crash report").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
-        } else {
-            Intent.createChooser(
-                Intent(Intent.ACTION_SEND).setType("text/plain")
-                    .putExtra(Intent.EXTRA_SUBJECT, subject)
-                    .putExtra(Intent.EXTRA_TEXT, body),
-                "Send crash report"
-            )
-        }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
     }
 
     private fun nativeExitReport(context: Context): String? {

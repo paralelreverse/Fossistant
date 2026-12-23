@@ -19,6 +19,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -39,7 +45,7 @@ import kotlin.coroutines.resume
  * read from, so the phone keeps exactly one copy of each model (no copy inside the APK, no second unpacked copy).
  *
  * - Resumable: data goes to `<name>.part` with HTTP Range requests, so a dropped connection continues later.
- * - Pinned: size and SHA-256 must match the build the full APK bundles. For Gemma that is the MTP build; on top
+ * - Pinned: size and SHA-256 must match the build the full APK bundles. For Gemma, on top
  *   of the hash, LiteRT is asked whether the file really has its MTP drafter, and a file without one is deleted.
  * - Device preparation: LiteRT builds the GPU programs for this phone when the model is first loaded
  *   ([GemmaLiteRtEngine.ensureInitialized]), cached in `files/litertlm_compiled_shaders`.
@@ -54,8 +60,12 @@ class ModelDownloadManager(private val context: Context) {
         val downloadedBytes: Long = 0L,
         val totalBytes: Long = 0L,
         val bytesPerSecond: Long = 0L,
-        val error: String? = null
+        val error: String? = null,
+        /** The language model this download is for (Whisper may come along with it). */
+        val model: PrimaryLlmModel? = null
     ) {
+        /** Working on it: waiting for Wi-Fi, downloading, checking or loading. */
+        val isActive: Boolean get() = phase !in setOf(Phase.IDLE, Phase.DONE, Phase.ERROR)
         val fraction: Float get() = if (totalBytes > 0) (downloadedBytes.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f
     }
 
@@ -79,6 +89,13 @@ class ModelDownloadManager(private val context: Context) {
     private val _progress = MutableStateFlow(Progress())
     val progress: StateFlow<Progress> = _progress.asStateFlow()
 
+    /** The "Wi-Fi only" setting. Live, so switching it off releases a download that is waiting for Wi-Fi. */
+    private val wifiOnly = MutableStateFlow(true)
+
+    fun setWifiOnly(enabled: Boolean) {
+        wifiOnly.value = enabled
+    }
+
     private var job: Job? = null
     val isRunning: Boolean get() = job?.isActive == true
 
@@ -96,7 +113,16 @@ class ModelDownloadManager(private val context: Context) {
 
     fun isOnUnmeteredNetwork(): Boolean = isOnUnmeteredNetwork(context)
 
-    private suspend fun awaitUnmeteredNetwork() = awaitUnmeteredNetwork(context)
+    /** Returns on an unmetered network, or as soon as the user allows mobile data. */
+    private suspend fun awaitUnmeteredNetworkOrPermission() = coroutineScope {
+        val network = launch { awaitUnmeteredNetwork(context) }
+        val allowed = launch { wifiOnly.first { !it } }
+        select {
+            network.onJoin {}
+            allowed.onJoin {}
+        }
+        coroutineContext.cancelChildren()
+    }
 
     /**
      * Downloads whatever of [model] and [whisper] isn't on the phone yet. [wifiOnly] waits instead of using
@@ -108,18 +134,28 @@ class ModelDownloadManager(private val context: Context) {
         wifiOnly: Boolean,
         onPrimaryReady: suspend () -> Unit = {}
     ) {
+        setWifiOnly(wifiOnly)
         if (isRunning) return
-        val items = itemsFor(model, whisper)
-        if (items.isNotEmpty() || !isPrimaryReady(model)) {
+        if (itemsFor(model, whisper).isNotEmpty() || !isPrimaryReady(model)) {
             ModelDownloadService.start(context)
         }
+        val paused = job
         job = scope.launch {
-            val total = items.sumOf { it.sizeBytes }
+            // Only this job may report, and only until it's paused.
+            fun report(progress: Progress) {
+                ensureActive()
+                _progress.value = progress
+            }
             try {
+                report(Progress(Phase.DOWNLOADING, model.displayName, 0L, model.downloadSizeBytes, model = model))
+                // A paused download may still hold its file for a moment; two writers would corrupt it.
+                paused?.join()
+                val items = itemsFor(model, whisper)
+                val total = items.sumOf { it.sizeBytes }
                 if (items.isNotEmpty()) {
                     if (wifiOnly && !isOnUnmeteredNetwork()) {
-                        _progress.value = Progress(Phase.WAITING_FOR_WIFI, "Waiting for Wi-Fi…", 0L, total)
-                        awaitUnmeteredNetwork()
+                        report(Progress(Phase.WAITING_FOR_WIFI, "Waiting for Wi-Fi…", 0L, total, model = model))
+                        awaitUnmeteredNetworkOrPermission()
                     }
                     val needed = missingBytes(model, whisper) + SPACE_MARGIN_BYTES
                     if (freeBytes() < needed) {
@@ -130,34 +166,58 @@ class ModelDownloadManager(private val context: Context) {
                     var done = 0L
                     for (item in items) {
                         download(item) { bytes, speed ->
-                            _progress.value = Progress(Phase.DOWNLOADING, item.label, done + bytes, total, speed)
+                            report(Progress(Phase.DOWNLOADING, item.label, done + bytes, total, speed, model = model))
                         }
-                        _progress.value = Progress(Phase.VERIFYING, item.label, done + item.sizeBytes, total)
+                        report(Progress(Phase.VERIFYING, item.label, done + item.sizeBytes, total, model = model))
                         verifyAndInstall(item)
                         done += item.sizeBytes
                     }
                 }
                 if (isPrimaryReady(model)) {
-                    _progress.value = Progress(Phase.PREPARING, "Optimizing ${model.displayName} for this phone", total, total)
+                    report(Progress(Phase.PREPARING, "Optimizing ${model.displayName} for this phone", total, total, model = model))
                     onPrimaryReady()
                 }
-                _progress.value = Progress(Phase.DONE, "Ready", total, total)
+                report(Progress(Phase.DONE, "Ready", total, total, model = model))
             } catch (t: Throwable) {
+                // Paused: cancel() has already reported it, and a resumed download may be reporting by now.
+                if (!isActive) throw t as? kotlinx.coroutines.CancellationException ?: return@launch
                 if (t is kotlinx.coroutines.CancellationException) {
                     _progress.value = Progress(Phase.IDLE)
                     throw t
                 }
                 AppLogger.w(TAG, "Model download failed: ${t.message}", t)
-                _progress.value = _progress.value.copy(phase = Phase.ERROR, error = t.message ?: "Download failed")
+                _progress.value = _progress.value.copy(model = model, phase = Phase.ERROR, error = t.message ?: "Download failed")
             }
         }
     }
 
     /** Pauses; the `.part` files stay so the next [start] resumes. */
     fun cancel() {
+        // Kept in [job], so the next start() waits until it has let go of the file.
         job?.cancel()
-        job = null
         _progress.value = Progress(Phase.IDLE)
+    }
+
+    /** Bytes of [model] still to download; 0 when it's on the phone. */
+    fun primaryMissingBytes(model: PrimaryLlmModel): Long =
+        if (isPrimaryReady(model)) 0L
+        else model.downloadSizeBytes - File(modelsDir, model.filename + ".part").length().coerceAtMost(model.downloadSizeBytes)
+
+    /** Space [model] takes on the phone, finished or half downloaded. */
+    fun bytesOnPhone(model: PrimaryLlmModel): Long =
+        listOf("", ".part").sumOf { File(modelsDir, model.filename + it).length() }
+
+    /** Frees [model]'s space: its file, an unfinished download and the GPU programs made for it. */
+    fun delete(model: PrimaryLlmModel) {
+        if (isRunning && _progress.value.model == model) cancel()
+        listOf("", ".part", ".etag", ".tmp", ".import").forEach { File(modelsDir, model.filename + it).delete() }
+        deleteShaderCache(model.filename)
+        AppLogger.i(TAG, "Deleted ${model.displayName}")
+    }
+
+    private fun deleteShaderCache(fileName: String) {
+        File(context.filesDir, "litertlm_compiled_shaders").listFiles { f -> f.name.startsWith("${fileName}_") }
+            ?.forEach { it.delete() }
     }
 
     private fun itemsFor(model: PrimaryLlmModel, whisper: WhisperModelChoice): List<Item> = buildList {
@@ -198,8 +258,7 @@ class ModelDownloadManager(private val context: Context) {
         }
         val target = File(modelsDir, item.fileName)
         // Drop GPU programs built for an older file of the same name.
-        File(context.filesDir, "litertlm_compiled_shaders").listFiles { f -> f.name.startsWith("${item.fileName}_") }
-            ?.forEach { it.delete() }
+        deleteShaderCache(item.fileName)
         ResumableFileDownloader.installPartFile(part, target, item.label)
         AppLogger.i(TAG, "Installed ${item.label} (${target.length()} bytes) in ${target.parent}")
     }
@@ -290,14 +349,12 @@ class ModelDownloadService : Service() {
         if (observerJob?.isActive != true) {
             observerJob = scope.launch {
                 val nm = getSystemService(NotificationManager::class.java)
-                var seenActive = false
                 manager.progress.collect { p ->
                     when (p.phase) {
                         ModelDownloadManager.Phase.WAITING_FOR_WIFI,
                         ModelDownloadManager.Phase.DOWNLOADING,
                         ModelDownloadManager.Phase.VERIFYING,
                         ModelDownloadManager.Phase.PREPARING -> {
-                            seenActive = true
                             nm?.notify(NOTIFICATION_ID, buildNotification(p))
                         }
                         ModelDownloadManager.Phase.DONE,
@@ -306,7 +363,8 @@ class ModelDownloadService : Service() {
                             stopSelf()
                         }
                         ModelDownloadManager.Phase.IDLE -> {
-                            if (seenActive || !manager.isRunning) {
+                            // Paused, unless it was resumed right away.
+                            if (!manager.isRunning) {
                                 stopForeground(STOP_FOREGROUND_REMOVE)
                                 stopSelf()
                             }

@@ -2,7 +2,7 @@
 
 An on-device Android assistant. Everything runs on the phone: Gemma 4 E2B (LiteRT-LM, with Multi-Token
 Prediction) understands what you say in any of its languages and calls the phone's tools itself, and Whisper
-turns speech into text. No account and no cloud model. The internet is only used for things like web search,
+turns speech into text. LFM3-VL 2B is a second model you can switch to in Settings > AI Model. No account and no cloud model. The internet is only used for things like web search,
 weather and the one-time model download.
 
 ## What it can do
@@ -24,20 +24,19 @@ weather and the one-time model download.
 
 ## Building
 
-Requirements: JDK 21, the Android SDK (platform 35) and an arm64 phone with 8 GB of RAM or more.
+Requirements: JDK 21 (plus JDK 25 to run the unit tests), the Android SDK (platform 35) and an arm64 phone with 8 GB of RAM or more.
 
 ```bash
 ./gradlew assembleSlimDebug
 ```
 
-The **slim** build has no models inside. On first launch, the setup downloads Gemma 4 E2B (2.6 GB, checked
-against a pinned SHA-256) and Whisper into the app's private storage.
+The **slim** build has no models inside. On first launch, the setup downloads the model you pick (Gemma 4 E2B,
+2.5 GB, or LFM3-VL 2B, 1.8 GB; both checked against a pinned SHA-256) and Whisper into the app's private storage.
 
 Optional build properties (in `gradle.properties` or as `-P`):
 
-- `crashReportEmail=you@example.com`: the address crash reports are emailed to. Without it, the app
-  offers the share sheet.
-- `gemmaModelUrl=https://...`: a mirror for the Gemma download. It is still checked against the pinned hash.
+- `gemmaModelUrl=https://...` and `lfm3ModelUrl=https://...`: mirrors for the model downloads. They are still
+  checked against the pinned hashes.
 
 ### Native libraries
 
@@ -51,7 +50,7 @@ used (llama.cpp with Fossistant's patch, whisper.cpp, stable-diffusion.cpp, Vulk
 ## Licence
 
 Apache License 2.0, see [LICENSE](LICENSE). Models and third-party libraries keep their own licences
-(Gemma Terms of Use, MIT for llama.cpp, whisper.cpp and stable-diffusion.cpp, and others).
+(Gemma Terms of Use, the LFM Open License for LFM3-VL, MIT for llama.cpp, whisper.cpp and stable-diffusion.cpp, and others).
 
 ## Warning
 

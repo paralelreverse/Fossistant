@@ -15,6 +15,10 @@
     @com.google.ai.edge.litertlm.Tool <methods>;
 }
 
+# LFM3's tool catalog and the Gemma call recovery look the tools up with Kotlin reflection
+-keep class kotlin.reflect.** { *; }
+-dontwarn kotlin.reflect.**
+
 # Keep callbacks and native methods called from JNI (libwhisper_jni.so and libsd_jni.so)
 -keep class org.fossistant.assistant.engine.ImageGenEngine$StepListener {
     void onStep(int, int);

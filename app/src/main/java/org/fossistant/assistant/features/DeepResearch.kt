@@ -1,18 +1,12 @@
 package org.fossistant.assistant.features
 
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.withContext
-import okhttp3.Request
 import org.fossistant.assistant.engine.GemmaLiteRtEngine
 import org.fossistant.assistant.model.ToolCallRequest
 import org.fossistant.assistant.tools.DeviceAndWebToolExecutor
-import org.jsoup.Jsoup
+import org.fossistant.assistant.tools.DeviceAndWebToolExecutor.WebHit
 import java.net.URI
-import java.net.URLDecoder
-import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
 
 /**
  * Deep Research (Perplexity / ChatGPT / Gemini style) with an on-device model: plan several searches, read the
@@ -33,23 +27,18 @@ class DeepResearch(
         val failed: Boolean = false
     )
 
-    data class WebResult(val title: String, val url: String, val snippet: String)
-
-    private val http = org.fossistant.assistant.util.SharedHttp.client.newBuilder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
-
     fun run(question: String): Flow<Update> = flow {
         emit(Update("Planning the research…"))
         val plan = engine.completeOnce(PLAN_INSTRUCTIONS, question, maxTokens = 200)
         val queries = parseQueries(plan, question)
 
-        val results = LinkedHashMap<String, WebResult>()
+        val results = LinkedHashMap<String, WebHit>()
         for (query in queries) {
             emit(Update("Searching: $query"))
-            search(query).forEach { result -> results.putIfAbsent(normalizeUrl(result.url), result) }
+            // The same search chain as the search_web tool (Brave, then DuckDuckGo, then Wikipedia), so one blocked
+            // search site doesn't stop the research.
+            executor.webHits(query).filter { it.url.isNotBlank() }.take(RESULTS_PER_QUERY)
+                .forEach { result -> results.putIfAbsent(resultKey(result), result) }
         }
         if (results.isEmpty()) {
             emit(Update("I couldn't reach any search results. Check the internet connection and try again.", done = true, failed = true))
@@ -57,12 +46,16 @@ class DeepResearch(
         }
 
         val notes = mutableListOf<Pair<Source, String>>()
+        val read = HashSet<String>()
         val candidates = results.values.take(MAX_PAGES_TRIED)
         for ((i, result) in candidates.withIndex()) {
             if (notes.size >= MAX_SOURCES) break
-            emit(Update("Reading ${i + 1}/${candidates.size}: ${host(result.url)}"))
-            val page = executor.execute(ToolCallRequest("fetch_webpage", mapOf("url" to result.url)))
-            val text = (page.rawPayload?.takeIf { page.success } ?: result.snippet).take(PAGE_CHARS)
+            // Brave links lead through its redirect page; the report cites the page itself.
+            val url = executor.resolveResultUrl(result.url) ?: continue
+            if (!read.add(normalizeUrl(url))) continue
+            emit(Update("Reading ${i + 1}/${candidates.size}: ${host(url)}"))
+            val page = executor.execute(ToolCallRequest("fetch_webpage", mapOf("url" to url)))
+            val text = (page.rawPayload?.takeIf { page.success } ?: result.text).take(PAGE_CHARS)
             if (text.length < 200) continue
             val note = engine.completeOnce(
                 NOTES_INSTRUCTIONS,
@@ -70,7 +63,7 @@ class DeepResearch(
                 maxTokens = 320
             )?.trim().orEmpty()
             if (note.isBlank() || note.startsWith(IRRELEVANT, ignoreCase = true)) continue
-            notes.add(Source(notes.size + 1, result.title.ifBlank { host(result.url) }, result.url) to note.take(NOTE_CHARS))
+            notes.add(Source(notes.size + 1, result.title.ifBlank { host(url) }, url) to note.take(NOTE_CHARS))
         }
         if (notes.isEmpty()) {
             emit(Update("The pages I found didn't answer the question. Try rephrasing it.", done = true, failed = true))
@@ -83,26 +76,6 @@ class DeepResearch(
             ?: notesText
         val sources = notes.map { it.first }
         emit(Update("Done", report = withSourceList(report, sources), sources = sources, done = true))
-    }
-
-    /** DuckDuckGo HTML results with the real target URLs (DuckDuckGo wraps them in a redirect). */
-    suspend fun search(query: String): List<WebResult> = withContext(Dispatchers.IO) {
-        runCatching {
-            val request = Request.Builder()
-                .url("https://html.duckduckgo.com/html/?q=" + URLEncoder.encode(query, "UTF-8"))
-                .header("User-Agent", "Mozilla/5.0 (Android 15; Mobile; rv:130.0) Gecko/130.0 Firefox/130.0")
-                .build()
-            http.newCall(request).execute().use { response ->
-                val html = org.fossistant.assistant.util.SharedHttp.readCappedText(response.body, 512 * 1024)
-                val doc = Jsoup.parse(html)
-                doc.select(".result").mapNotNull { element ->
-                    val link = element.selectFirst("a.result__a") ?: return@mapNotNull null
-                    val url = resolveDuckDuckGoUrl(link.attr("href")) ?: return@mapNotNull null
-                    if ("duckduckgo.com" in url) return@mapNotNull null
-                    WebResult(link.text().trim(), url, element.select(".result__snippet").text().trim())
-                }.take(RESULTS_PER_QUERY)
-            }
-        }.getOrDefault(emptyList())
     }
 
     companion object {
@@ -138,14 +111,13 @@ class DeepResearch(
             return lines.ifEmpty { listOf(question.take(120)) }
         }
 
-        internal fun resolveDuckDuckGoUrl(href: String): String? {
-            val full = if (href.startsWith("//")) "https:$href" else href
-            if ("uddg=" in full) {
-                val encoded = full.substringAfter("uddg=").substringBefore('&')
-                return URLDecoder.decode(encoded, "UTF-8")
-            }
-            return full.takeIf { it.startsWith("http") }
-        }
+        /**
+         * What makes two results the same page. Brave's redirect links differ for every search, so its results
+         * are told apart by the address it shows and the title instead.
+         */
+        internal fun resultKey(result: WebHit): String =
+            if (DeviceAndWebToolExecutor.isBraveRedirect(result.url)) "${result.site}|${result.title}".lowercase()
+            else normalizeUrl(result.url)
 
         internal fun withSourceList(report: String, sources: List<Source>): String = buildString {
             append(report.trim())

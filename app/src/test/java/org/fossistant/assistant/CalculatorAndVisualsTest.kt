@@ -214,10 +214,36 @@ class CalculatorAndVisualsTest {
               {"pageid":1,"title":"Eiffel Tower","index":1,"thumbnail":{"source":"https://upload.wikimedia.org/e.jpg"},"fullurl":"https://en.wikipedia.org/wiki/Eiffel_Tower"}
             ]}}
         """.trimIndent()
-        val wikiPhotos = PhotoSearch.parseWikipedia(wiki)
-        assertEquals(listOf("Eiffel Tower", "Paris"), wikiPhotos.map { it.title })
+        // Only the article the search is about: Paris is related, but not what was asked for.
+        val wikiPhotos = PhotoSearch.parseWikipedia(wiki, "Eiffel Tower at night")
+        assertEquals(listOf("Eiffel Tower"), wikiPhotos.map { it.title })
         assertEquals("https://upload.wikimedia.org/e.jpg", wikiPhotos.first().imageUrl)
         assertEquals("Wikipedia", wikiPhotos.first().source)
+
+        // "Lewis Hamilton net worth" also finds other drivers; their photos must not show.
+        val drivers = """
+            {"query":{"pages":[
+              {"pageid":1,"title":"Lewis Hamilton","index":1,"thumbnail":{"source":"https://upload.wikimedia.org/lh.jpg"}},
+              {"pageid":2,"title":"Max Verstappen","index":3,"thumbnail":{"source":"https://upload.wikimedia.org/mv.jpg"}},
+              {"pageid":3,"title":"George Russell (racing driver)","index":2,"thumbnail":{"source":"https://upload.wikimedia.org/gr.jpg"}}
+            ]}}
+        """.trimIndent()
+        assertEquals(listOf("Lewis Hamilton"), PhotoSearch.parseWikipedia(drivers, "Lewis Hamilton net worth").map { it.title })
+        assertTrue(PhotoSearch.parseWikipedia(drivers, "fastest F1 drivers").isEmpty())
+    }
+
+    @Test
+    fun `wikipedia photos only for articles the search names`() {
+        assertTrue(PhotoSearch.queryNamesArticle("Lewis Hamilton net worth", "Lewis Hamilton"))
+        assertTrue(PhotoSearch.queryNamesArticle("red pandas", "Red panda"))
+        assertTrue(PhotoSearch.queryNamesArticle("beyonce concert", "Beyoncé"))
+        assertTrue(PhotoSearch.queryNamesArticle("beatles albums", "The Beatles"))
+        assertTrue(PhotoSearch.queryNamesArticle("George Russell crash", "George Russell (racing driver)"))
+        assertFalse(PhotoSearch.queryNamesArticle("Lewis Hamilton net worth", "Max Verstappen"))
+        assertFalse(PhotoSearch.queryNamesArticle("Eiffel Tower", "Paris"))
+        assertFalse(PhotoSearch.queryNamesArticle("Lewis Hamilton", "Lewis Hamilton Racing Team")) // more than was asked
+        assertFalse(PhotoSearch.queryNamesArticle("cat", "Catalonia"))
+        assertFalse(PhotoSearch.queryNamesArticle("anything", "(disambiguation)"))
     }
 
     @Test

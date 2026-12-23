@@ -345,7 +345,7 @@ class FossistantVoiceInteractionSession(context: Context) :
                 "Screen sharing needs the Fossistant accessibility service. Enable it in Android Settings > Accessibility."
             )
             !FossistantApp.primaryModelChoice.supportsVision -> viewModel.reportError(
-                "${FossistantApp.primaryModelChoice.displayName} can't see images. Switch to Gemma 4 E2B in Settings to share your screen."
+                "${FossistantApp.primaryModelChoice.displayName} can't see images. Pick another model in Settings > AI Model to share your screen."
             )
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ->
                 launchOverlayActivityForPermission()

@@ -121,7 +121,7 @@ class FossistantApp : Application() {
         ttsEngine = FastMultilingualTtsEngine(context = applicationContext)
         sttEngine = WhisperMultilingualSttEngine(context = applicationContext).apply {
             setHardwareBackend(whisperHardwareBackend)
-            audioToGemma = Companion.gemmaVoiceInput
+            audioToGemma = Companion.voiceGoesToModel
         }
         toolExecutor = DeviceAndWebToolExecutor(context = applicationContext)
         watchInstalledApps()
@@ -196,6 +196,8 @@ class FossistantApp : Application() {
         // Cancel deferred background model unload (and re-warm if previously trimmed) when any UI resumes.
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityResumed(activity: android.app.Activity) {
+                // A new release on GitHub: one notification per version; it downloads the APK when tapped.
+                org.fossistant.assistant.util.UpdateChecker.checkIfDue(this@FossistantApp, appScope)
                 if (::gemmaEngine.isInitialized) {
                     gemmaEngine.cancelDeferredMemoryRelease()
                     if (initialWarmupFinished &&
@@ -244,7 +246,7 @@ class FossistantApp : Application() {
             }
         }
         appScope.launch(Dispatchers.IO) {
-            if (!Companion.gemmaVoiceInput) {
+            if (!Companion.voiceGoesToModel) {
                 sttEngine.switchModel(whisperModelChoice)
             }
             if (BuildConfig.BUNDLES_MODELS) {
@@ -319,6 +321,24 @@ class FossistantApp : Application() {
         super.onTerminate()
     }
 
+    /**
+     * Makes [model] the language model: saves the choice, loads it, and gives Whisper back its job when the new
+     * model can't take recordings. Returns false when it couldn't be loaded. When the engine kept the old model
+     * because a reply was still running, the choice goes back to that one too.
+     */
+    suspend fun switchPrimaryModel(model: PrimaryLlmModel): Boolean {
+        primaryModelChoice = model
+        savePreferences(this)
+        val loaded = gemmaEngine.switchModel(model)
+        if (!loaded && gemmaEngine.activeModel != model) {
+            primaryModelChoice = gemmaEngine.activeModel
+            savePreferences(this)
+        }
+        sttEngine.audioToGemma = voiceGoesToModel
+        if (voiceGoesToModel) sttEngine.releaseWhisper() else sttEngine.switchModel(whisperModelChoice)
+        return loaded
+    }
+
     internal fun syncRuntimeSettings() {
         if (::memoryManager.isInitialized) {
             memoryManager.isMemoryEnabled = Companion.aiMemoryEnabled
@@ -338,7 +358,7 @@ class FossistantApp : Application() {
             gemmaEngine.nativeVoiceInput = Companion.gemmaVoiceInput
         }
         if (::sttEngine.isInitialized) {
-            sttEngine.audioToGemma = Companion.gemmaVoiceInput
+            sttEngine.audioToGemma = Companion.voiceGoesToModel
         }
     }
 
@@ -479,6 +499,9 @@ class FossistantApp : Application() {
         /** Experimental: spoken prompts go to Gemma as audio (its own audio encoder) instead of through Whisper. */
         @Volatile
         var gemmaVoiceInput: Boolean = false
+
+        /** Voice prompts go to the language model as recordings: switched on, and the chosen model has ears. */
+        val voiceGoesToModel: Boolean get() = gemmaVoiceInput && primaryModelChoice.supportsAudio
 
         /** The first-launch setup (language, voice, models, permissions, tour) has been finished. */
         @Volatile

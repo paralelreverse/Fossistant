@@ -25,6 +25,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.animation.fadeIn
@@ -36,6 +37,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -77,6 +79,7 @@ import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.TravelExplore
 import androidx.compose.material.icons.filled.Palette
@@ -226,6 +229,7 @@ class MainActivity : ComponentActivity() {
                 var pendingImportModel by remember { mutableStateOf<PrimaryLlmModel?>(null) }
                 var showHardwareAccelerationDialog by remember { mutableStateOf(false) }
                 var showLogsDialog by remember { mutableStateOf(false) }
+                var showAiModelDialog by remember { mutableStateOf(false) }
                 var showStorageDialog by remember { mutableStateOf(false) }
                 var showInspectorDialog by remember { mutableStateOf(false) }
 
@@ -389,7 +393,7 @@ class MainActivity : ComponentActivity() {
                         },
                         confirmButton = {
                             TextButton(onClick = {
-                                runCatching { crashContext.startActivity(org.fossistant.assistant.util.CrashReporter.sendIntent(report)) }
+                                org.fossistant.assistant.util.CrashReporter.send(crashContext, report)
                                 org.fossistant.assistant.util.CrashReporter.clear(crashContext)
                                 crashReport = null
                             }) { Text("Send report", color = Color(0xFFA78BFA)) }
@@ -432,6 +436,13 @@ class MainActivity : ComponentActivity() {
                     } else {
                         viewModel.reportError("Microphone permission is required for Whisper voice mode.")
                     }
+                }
+
+                // Dictation starts on the next hold once the microphone is allowed.
+                val dictationPermissionLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    if (!granted) viewModel.reportError("Microphone permission is needed for dictation.")
                 }
 
                 val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -561,6 +572,7 @@ class MainActivity : ComponentActivity() {
                         onToggleSyncLauncherIcon = { viewModel.toggleSyncLauncherIcon(it) },
                         onStartModelDownload = { viewModel.startModelDownload() },
                         onCancelModelDownload = { viewModel.cancelModelDownload() },
+                        onOpenAiModel = { showAiModelDialog = true },
                         onOpenStorageManager = { showStorageDialog = true },
                         onOpenModelInspector = { showInspectorDialog = true },
                         onUnloadModel = { viewModel.releaseGemmaFromRamNow() },
@@ -575,6 +587,17 @@ class MainActivity : ComponentActivity() {
                                 org.fossistant.assistant.features.ChatExporter.shareMarkdown(this@MainActivity, session, uiState.aiName)
                             }
                         },
+                        onDictateStart = {
+                            if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) ==
+                                PackageManager.PERMISSION_GRANTED
+                            ) {
+                                viewModel.startHoldDictation()
+                            } else {
+                                dictationPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
+                        onDictateEnd = { viewModel.finishHoldDictation() },
+                        onDictationConsumed = { viewModel.consumeDictatedText() },
                         voiceRmsProvider = viewModel.voiceRmsProvider,
                         ttsLevelProvider = viewModel.ttsLevelProvider
                     ),
@@ -821,6 +844,23 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                if (showAiModelDialog) {
+                    AiModelDialog(
+                        uiState = uiState,
+                        isOnPhone = viewModel::isModelOnPhone,
+                        canDelete = viewModel::canDeleteModel,
+                        missingBytes = viewModel::modelBytesMissing,
+                        bytesOnPhone = viewModel::modelBytesOnPhone,
+                        freeBytes = viewModel::freeStorageBytes,
+                        onChoose = viewModel::chooseModel,
+                        onPause = viewModel::cancelModelDownload,
+                        onImport = viewModel::requestModelImport,
+                        onDelete = viewModel::deleteModel,
+                        onSetWifiOnly = viewModel::setDownloadOverWifiOnly,
+                        onDismiss = { showAiModelDialog = false }
+                    )
+                }
+
                 if (showStorageDialog) {
                     StorageManagerDialog(
                         moodTheme = moodTheme,
@@ -833,6 +873,7 @@ class MainActivity : ComponentActivity() {
                         uiState = uiState,
                         onUnloadModel = { viewModel.releaseGemmaFromRamNow() },
                         onCompressContext = { viewModel.compressChatContext() },
+                        onSwitchModel = { showAiModelDialog = true },
                         onOpenHardwareSettings = { showHardwareAccelerationDialog = true },
                         onDismiss = { showInspectorDialog = false }
                     )
@@ -1213,12 +1254,18 @@ data class FeatureUiActions(
     val onToggleSyncLauncherIcon: (Boolean) -> Unit = {},
     val onStartModelDownload: () -> Unit = {},
     val onCancelModelDownload: () -> Unit = {},
+    /** Settings > AI Model: switch between Gemma and LFM3-VL. */
+    val onOpenAiModel: () -> Unit = {},
     val onOpenStorageManager: () -> Unit = {},
     val onOpenModelInspector: () -> Unit = {},
     val onUnloadModel: () -> Unit = {},
     val onCompressContext: () -> Unit = {},
     val onExportChatPdf: (PreviousChatSession) -> Unit = {},
     val onExportChatMarkdown: (PreviousChatSession) -> Unit = {},
+    /** Hold-to-talk dictation: the voice button is held / let go; the words went into the chat box. */
+    val onDictateStart: () -> Unit = {},
+    val onDictateEnd: () -> Unit = {},
+    val onDictationConsumed: () -> Unit = {},
     val voiceRmsProvider: (() -> Float)? = null,
     val ttsLevelProvider: (() -> Float)? = null
 )
@@ -1274,7 +1321,17 @@ fun BiomorphicFossistantApp(
     var lastLlmBubbleCenterYInPx by remember { mutableFloatStateOf(0f) }
     val density = LocalDensity.current
 
+    // Dictated words go into the chat box after anything already typed; they are never sent on their own.
+    LaunchedEffect(uiState.dictatedText) {
+        val words = uiState.dictatedText ?: return@LaunchedEffect
+        inputText = listOf(inputText.trimEnd(), words).filter { it.isNotBlank() }.joinToString(" ")
+        featureActions.onDictationConsumed()
+    }
+
     val blobActivityState = when {
+        // Dictating: the blob listens and swells with the voice; writing it down: the reasoning sweep.
+        uiState.dictationPhase == DictationPhase.LISTENING -> BlobActivityState.USER_TALKING
+        uiState.dictationPhase == DictationPhase.TRANSCRIBING -> BlobActivityState.AI_REASONING
         uiState.isReasoning -> BlobActivityState.AI_REASONING
         uiState.isGenerating || uiState.isTtsSpeaking -> BlobActivityState.AI_TALKING
         uiState.voiceRmsDb > 30f || inputText.isNotEmpty() -> BlobActivityState.USER_TALKING
@@ -1322,18 +1379,26 @@ fun BiomorphicFossistantApp(
 
         val lastLlmMsgId = uiState.messages.lastOrNull { !it.isUser }?.id
         val lastLlmYDp = with(density) { lastLlmBubbleCenterYInPx.toDp() }
+        // Dictating in a chat: the small blob docked by the last answer comes out to listen above the voice button
+        // (on the home screen and in an empty chat it is already big and in view).
+        val blobListensAboveInput = uiState.dictationPhase != null &&
+            uiState.screenMode == AppScreenMode.TEXT_CHAT && lastLlmMsgId != null
 
         val targetBlobSize = when (uiState.screenMode) {
             AppScreenMode.OPEN_HOME -> 290.dp
             AppScreenMode.VOICE_MODE -> 255.dp
-            AppScreenMode.TEXT_CHAT -> if (lastLlmMsgId != null) 42.dp else 240.dp
+            AppScreenMode.TEXT_CHAT -> when {
+                blobListensAboveInput -> 150.dp
+                lastLlmMsgId != null -> 42.dp
+                else -> 240.dp
+            }
             AppScreenMode.SETTINGS -> 0.dp
         }
 
         val targetBlobX = when (uiState.screenMode) {
             AppScreenMode.OPEN_HOME -> (screenWidthDp - targetBlobSize) / 2f
             AppScreenMode.VOICE_MODE -> (screenWidthDp - targetBlobSize) / 2f
-            AppScreenMode.TEXT_CHAT -> if (lastLlmMsgId != null) 14.dp else (screenWidthDp - targetBlobSize) / 2f
+            AppScreenMode.TEXT_CHAT -> if (lastLlmMsgId != null && !blobListensAboveInput) 14.dp else (screenWidthDp - targetBlobSize) / 2f
             AppScreenMode.SETTINGS -> (screenWidthDp / 2f)
         }
 
@@ -1341,7 +1406,10 @@ fun BiomorphicFossistantApp(
             AppScreenMode.OPEN_HOME -> ((screenHeightDp - targetBlobSize) * 0.40f).coerceAtLeast(80.dp)
             AppScreenMode.VOICE_MODE -> (screenHeightDp * 0.20f)
             AppScreenMode.TEXT_CHAT -> {
-                if (lastLlmMsgId != null && lastLlmYDp > 40.dp) {
+                if (blobListensAboveInput) {
+                    // Just above the input bar (54 dp buttons with 14 dp padding above and below).
+                    screenHeightDp - 92.dp - targetBlobSize
+                } else if (lastLlmMsgId != null && lastLlmYDp > 40.dp) {
                     (lastLlmYDp - 21.dp).coerceIn(64.dp, screenHeightDp - 110.dp)
                 } else {
                     screenHeightDp * 0.52f
@@ -1374,10 +1442,14 @@ fun BiomorphicFossistantApp(
                 typingPulseTrigger = typingPulseTrigger,
                 voiceRmsLevel = uiState.voiceRmsDb,
                 ttsAudioLevel = uiState.ttsAudioLevel,
-                showVoiceConcentricRings = uiState.screenMode == AppScreenMode.VOICE_MODE,
+                // Ripples while it listens: in voice mode, and while the voice button is held for dictation.
+                showVoiceConcentricRings = uiState.screenMode == AppScreenMode.VOICE_MODE ||
+                    uiState.dictationPhase == DictationPhase.LISTENING,
                 voiceRmsProvider = featureActions.voiceRmsProvider,
                 ttsLevelProvider = featureActions.ttsLevelProvider,
                 modifier = Modifier
+                    // In front of the chat while it listens above the input bar, so the bubbles don't cover it.
+                    .zIndex(if (blobListensAboveInput) 1f else 0f)
                     .offset(x = animatedBlobX, y = animatedBlobY)
                     .size(animatedBlobSize)
                     .clickable(
@@ -1788,8 +1860,26 @@ fun BiomorphicFossistantApp(
                             val isActiveDownload = dlPhase == org.fossistant.assistant.engine.ModelDownloadManager.Phase.DOWNLOADING ||
                                 dlPhase == org.fossistant.assistant.engine.ModelDownloadManager.Phase.WAITING_FOR_WIFI ||
                                 dlPhase == org.fossistant.assistant.engine.ModelDownloadManager.Phase.VERIFYING
-                            Text(
-                                text = if (isActiveDownload) "Cancel" else "Download",
+                            // The other model failed to download: the current one still works, so this can go away.
+                            if (dlPhase == org.fossistant.assistant.engine.ModelDownloadManager.Phase.ERROR &&
+                                uiState.modelDownload.model != uiState.primaryModelChoice
+                            ) {
+                                Text(
+                                    text = "Dismiss",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 13.sp,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { featureActions.onCancelModelDownload() }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                            if (dlPhase != org.fossistant.assistant.engine.ModelDownloadManager.Phase.PREPARING) Text(
+                                text = when {
+                                    isActiveDownload -> "Pause"
+                                    dlPhase == org.fossistant.assistant.engine.ModelDownloadManager.Phase.ERROR -> "Retry"
+                                    else -> "Download"
+                                },
                                 color = moodTheme.secondaryAccent,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -2050,7 +2140,10 @@ fun BiomorphicFossistantApp(
                         },
                         onStopClick = featureActions.onStopGeneration,
                         onToggleReasoningClick = onToggleReasoning,
-                        onMicClick = onMicButtonClick
+                        onMicClick = onMicButtonClick,
+                        dictationPhase = uiState.dictationPhase,
+                        onMicHoldStart = featureActions.onDictateStart,
+                        onMicHoldEnd = featureActions.onDictateEnd
                     )
                 }
             }
@@ -2249,9 +2342,10 @@ private fun DiagnosticErrorBanner(
  * - Left: Circular frosted `+` button
  * - Center: Black pill text field with mood-themed gradient border and inner right Paper-Plane Send button
  * - Right:
- *   - When [inputText] is blank: Circular frosted **Voice Mode (Mic)** button.
+ *   - When [inputText] is blank: Circular frosted **Voice Mode (Mic)** button. Tap: voice mode. Hold: dictation into
+ *     the text field while held ([onMicHoldStart] / [onMicHoldEnd]).
  *   - When [inputText] is not blank (user is texting): Turns into a **Reasoning Toggle** button
- *     ([isReasoningEnabled] is OFF by default; when toggled ON, activates Gemma 4 E2B `<|think|>` reasoning).
+ *     ([isReasoningEnabled] is OFF by default; when toggled ON, activates the model's reasoning).
  */
 @Composable
 private fun BottomBiomorphicInputBar(
@@ -2268,7 +2362,10 @@ private fun BottomBiomorphicInputBar(
     onSendClick: () -> Unit,
     onStopClick: () -> Unit = {},
     onToggleReasoningClick: () -> Unit,
-    onMicClick: () -> Unit
+    onMicClick: () -> Unit,
+    dictationPhase: DictationPhase? = null,
+    onMicHoldStart: () -> Unit = {},
+    onMicHoldEnd: () -> Unit = {}
 ) {
     val isUserTexting = inputText.isNotBlank()
     val borderBrush = moodBorderBrush(moodTheme)
@@ -2301,7 +2398,7 @@ private fun BottomBiomorphicInputBar(
 
         val focusRequester = remember { FocusRequester() }
 
-        // Center Black Pill with Gradient Border + Inline Mic + Inner Paper-Plane Send Button
+        // Center Black Pill with Gradient Border + Inner Paper-Plane Send Button
         Row(
             modifier = Modifier
                 .weight(1f)
@@ -2327,8 +2424,13 @@ private fun BottomBiomorphicInputBar(
             ) {
                 if (inputText.isEmpty()) {
                     Text(
-                        text = if (aiName.isEmpty()) "What should I research?" else "Ask $aiName...",
-                        color = Color(0xFF64748B),
+                        text = when {
+                            dictationPhase == DictationPhase.LISTENING -> "Listening… let go to finish"
+                            dictationPhase == DictationPhase.TRANSCRIBING -> "Writing down what you said…"
+                            aiName.isEmpty() -> "What should I research?"
+                            else -> "Ask $aiName..."
+                        },
+                        color = if (dictationPhase != null) moodTheme.secondaryAccent else Color(0xFF64748B),
                         fontSize = 15.sp
                     )
                 }
@@ -2349,24 +2451,6 @@ private fun BottomBiomorphicInputBar(
                         .fillMaxWidth()
                         .focusRequester(focusRequester)
                 )
-            }
-
-            if (isUserTexting) {
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onMicClick),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = if (isListeningVoice) Icons.Default.MicOff else Icons.Default.Mic,
-                        contentDescription = "Dictate",
-                        tint = if (isListeningVoice) Color(0xFFEC4899) else Color(0xFF94A3B8),
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                Spacer(modifier = Modifier.width(4.dp))
             }
 
             // Inner Right Dark Circle with Paper-Plane Send Icon
@@ -2392,7 +2476,7 @@ private fun BottomBiomorphicInputBar(
         // Right Circular Button:
         // - Busy generating/reasoning -> Stop button
         // - User texting -> Reasoning Toggle (OFF by default)
-        // - Empty input -> Voice Mode (Mic)
+        // - Empty input -> Voice Mode (Mic): tap for voice mode, hold to dictate into the text field
         Box(contentAlignment = Alignment.TopEnd) {
             when {
                 isBusy -> {
@@ -2466,14 +2550,31 @@ private fun BottomBiomorphicInputBar(
                     FrostedCircleIconButton(
                         size = 54.dp,
                         moodTheme = moodTheme,
-                        onClick = onMicClick
+                        // While dictation is written down, a tap must not start voice mode (it would drop the words).
+                        onClick = { if (dictationPhase == null) onMicClick() },
+                        onHold = onMicHoldStart,
+                        onHoldEnd = onMicHoldEnd,
+                        onHoldLabel = "Hold to dictate"
                     ) {
-                        Icon(
-                            imageVector = if (isListeningVoice) Icons.Default.MicOff else Icons.Default.Mic,
-                            contentDescription = if (isListeningVoice) "Turn Mic Off" else "Voice Mode",
-                            tint = if (isListeningVoice) Color(0xFFEC4899) else moodTheme.secondaryAccent,
-                            modifier = Modifier.size(25.dp)
-                        )
+                        when (dictationPhase) {
+                            DictationPhase.LISTENING -> Icon(
+                                imageVector = Icons.Default.GraphicEq,
+                                contentDescription = "Dictating",
+                                tint = moodTheme.secondaryAccent,
+                                modifier = Modifier.size(27.dp)
+                            )
+                            DictationPhase.TRANSCRIBING -> CircularProgressIndicator(
+                                color = moodTheme.secondaryAccent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            null -> Icon(
+                                imageVector = if (isListeningVoice) Icons.Default.MicOff else Icons.Default.Mic,
+                                contentDescription = if (isListeningVoice) "Turn Mic Off" else "Voice Mode",
+                                tint = if (isListeningVoice) Color(0xFFEC4899) else moodTheme.secondaryAccent,
+                                modifier = Modifier.size(25.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -2490,13 +2591,47 @@ private fun BottomBiomorphicInputBar(
     }
 }
 
+/**
+ * A round frosted button. With [onHold], a long press calls it (with a vibration) and letting go afterwards calls
+ * [onHoldEnd]; a short tap is still [onClick].
+ */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun FrostedCircleIconButton(
     size: androidx.compose.ui.unit.Dp,
     moodTheme: BlobMoodTheme,
     onClick: () -> Unit,
+    onHold: (() -> Unit)? = null,
+    onHoldEnd: () -> Unit = {},
+    onHoldLabel: String? = null,
     content: @Composable () -> Unit
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
+    var holding by remember { mutableStateOf(false) }
+    val currentOnHoldEnd by androidx.compose.runtime.rememberUpdatedState(onHoldEnd)
+    if (onHold != null) {
+        // The press ends (finger lifted, or the gesture cancelled) after a long press: the hold is over.
+        LaunchedEffect(interactionSource) {
+            interactionSource.interactions.collect { interaction ->
+                if (holding && (interaction is androidx.compose.foundation.interaction.PressInteraction.Release ||
+                        interaction is androidx.compose.foundation.interaction.PressInteraction.Cancel)
+                ) {
+                    holding = false
+                    currentOnHoldEnd()
+                }
+            }
+        }
+        // The button left the screen mid-hold (its release will never arrive): end the hold now.
+        androidx.compose.runtime.DisposableEffect(Unit) {
+            onDispose {
+                if (holding) {
+                    holding = false
+                    currentOnHoldEnd()
+                }
+            }
+        }
+    }
     Box(
         modifier = Modifier
             .size(size)
@@ -2511,7 +2646,23 @@ private fun FrostedCircleIconButton(
                 )
             )
             .border(1.2.dp, moodBorderBrush(moodTheme), CircleShape)
-            .clickable(onClick = onClick),
+            .then(
+                if (onHold == null) {
+                    Modifier.clickable(onClick = onClick)
+                } else {
+                    Modifier.combinedClickable(
+                        interactionSource = interactionSource,
+                        indication = androidx.compose.foundation.LocalIndication.current,
+                        onLongClickLabel = onHoldLabel,
+                        onLongClick = {
+                            holding = true
+                            haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                            onHold()
+                        },
+                        onClick = onClick
+                    )
+                }
+            ),
         contentAlignment = Alignment.Center
     ) {
         content()
@@ -3474,7 +3625,13 @@ private fun BiomorphicSettingsScreen(
 
         SettingsSectionLabel("INTELLIGENCE & HARDWARE", sectionColor)
 
-        val accelSubtitle = "Whisper: ${uiState.whisperHardwareBackend.shortBadge} • Gemma: ${uiState.primaryHardwareBackend.shortBadge}"
+        SettingsGlassRowChevron(
+            title = "AI Model (${uiState.primaryModelDisplayName})",
+            moodTheme = moodTheme,
+            onClick = featureActions.onOpenAiModel
+        )
+
+        val accelSubtitle = "Whisper: ${uiState.whisperHardwareBackend.shortBadge} • ${uiState.primaryModelDisplayName}: ${uiState.primaryHardwareBackend.shortBadge}"
         SettingsGlassRowChevron(
             title = "Hardware Acceleration ($accelSubtitle)",
             moodTheme = moodTheme,
@@ -3488,26 +3645,33 @@ private fun BiomorphicSettingsScreen(
             onCheckedChange = onToggleLimitCompute
         )
 
-        SettingsGlassRowToggle(
-            title = if (uiState.mtpEnabled) "Speculative Decoding (MTP): On" else "Speculative Decoding (MTP): Off",
-            checked = uiState.mtpEnabled,
-            moodTheme = moodTheme,
-            onCheckedChange = featureActions.onToggleMtp
-        )
+        // Only the settings that do something for the chosen model.
+        if (uiState.primaryModelChoice.hasMtpDrafter) {
+            SettingsGlassRowToggle(
+                title = if (uiState.mtpEnabled) "Speculative Decoding (MTP): On" else "Speculative Decoding (MTP): Off",
+                checked = uiState.mtpEnabled,
+                moodTheme = moodTheme,
+                onCheckedChange = featureActions.onToggleMtp
+            )
+        }
 
-        SettingsGlassRowToggle(
-            title = if (uiState.strictToolCalls) "Strict Tool Calls: On" else "Strict Tool Calls: Off",
-            checked = uiState.strictToolCalls,
-            moodTheme = moodTheme,
-            onCheckedChange = featureActions.onToggleStrictToolCalls
-        )
+        if (!uiState.primaryModelChoice.manualToolCalls) {
+            SettingsGlassRowToggle(
+                title = if (uiState.strictToolCalls) "Strict Tool Calls: On" else "Strict Tool Calls: Off",
+                checked = uiState.strictToolCalls,
+                moodTheme = moodTheme,
+                onCheckedChange = featureActions.onToggleStrictToolCalls
+            )
+        }
 
-        SettingsGlassRowToggle(
-            title = if (uiState.gemmaVoiceInput) "Gemma Voice Input (Experimental): On" else "Gemma Voice Input (Experimental): Off",
-            checked = uiState.gemmaVoiceInput,
-            moodTheme = moodTheme,
-            onCheckedChange = featureActions.onToggleGemmaVoice
-        )
+        if (uiState.primaryModelChoice.supportsAudio) {
+            SettingsGlassRowToggle(
+                title = if (uiState.gemmaVoiceInput) "Gemma Voice Input (Experimental): On" else "Gemma Voice Input (Experimental): Off",
+                checked = uiState.gemmaVoiceInput,
+                moodTheme = moodTheme,
+                onCheckedChange = featureActions.onToggleGemmaVoice
+            )
+        }
 
         SettingsSectionLabel("MEMORY, PRIVACY & BACKUP", sectionColor)
 

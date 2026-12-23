@@ -103,6 +103,31 @@ object GemmaToolCallRecovery {
     }
 }
 
+/** Whole-number inputs that may be left out: "alarm at 7" has no minutes, and 0 minutes to move means "not given". */
+private val NUMBERS_THAT_MAY_BE_MISSING = setOf("minute", "shiftMinutes")
+
+/**
+ * [raw] as the type tool input [param] takes. A number the model left out or wrote unreadably ("7:30" as the hour)
+ * is an error it can correct, never a silent 0: that set alarms for midnight.
+ */
+internal fun toolArgument(param: kotlin.reflect.KParameter, raw: String?): Any {
+    val value = raw.orEmpty().trim()
+    fun number(): Double {
+        if (value.isEmpty() && param.name in NUMBERS_THAT_MAY_BE_MISSING) return 0.0
+        return value.toDoubleOrNull()?.takeIf { it.isFinite() } ?: throw IllegalArgumentException(
+            if (value.isEmpty()) "the number for '${param.name}' is missing" else "'${param.name}' must be a plain number, not '$value'"
+        )
+    }
+    return when (param.type.classifier) {
+        Int::class -> number().toInt()
+        Long::class -> number().toLong()
+        Float::class -> number().toFloat()
+        Double::class -> number()
+        Boolean::class -> value.lowercase() in setOf("true", "on", "yes", "1", "enabled")
+        else -> value
+    }
+}
+
 /**
  * Invokes `@Tool` methods of [FossistantGemmaToolSet] (every group of it) by snake_case name when
  * LiteRT fails to parse a `call:name{...}` block emitted by Gemma.
@@ -132,14 +157,7 @@ class ToolSetInvoker(toolSet: FossistantGemmaToolSet) {
             fn.instanceParameter?.let { args[it] = entry.owner }
             fn.valueParameters.forEach { param ->
                 val snakeName = param.name?.replace(Regex("([a-z0-9])([A-Z])"), "$1_$2")?.lowercase()
-                val raw = (arguments[param.name] ?: snakeName?.let { arguments[it] }).orEmpty().trim()
-                args[param] = when (param.type.classifier) {
-                    Int::class -> raw.toDoubleOrNull()?.toInt() ?: 0
-                    Long::class -> raw.toDoubleOrNull()?.toLong() ?: 0L
-                    Double::class -> raw.toDoubleOrNull() ?: 0.0
-                    Boolean::class -> raw.lowercase() in setOf("true", "on", "yes", "1")
-                    else -> raw
-                }
+                args[param] = toolArgument(param, arguments[param.name] ?: snakeName?.let { arguments[it] })
             }
             fn.callBy(args)?.toString().orEmpty()
         } catch (t: Throwable) {

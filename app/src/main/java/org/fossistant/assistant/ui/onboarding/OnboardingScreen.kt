@@ -75,9 +75,11 @@ import kotlinx.coroutines.delay
 import org.fossistant.assistant.engine.FastMultilingualTtsEngine
 import org.fossistant.assistant.engine.ModelDownloadManager
 import org.fossistant.assistant.engine.ModelDownloadManager.Phase
+import org.fossistant.assistant.model.PrimaryLlmModel
 import org.fossistant.assistant.model.SupportedLanguage
 import org.fossistant.assistant.ui.AssistantUiState
 import org.fossistant.assistant.ui.AssistantViewModel
+import org.fossistant.assistant.ui.ModelCard
 import org.fossistant.assistant.ui.components.BlobActivityState
 import org.fossistant.assistant.ui.components.CosmicAiBlob
 
@@ -200,7 +202,7 @@ private fun WelcomeStep(uiState: AssistantUiState) {
         Spacer(Modifier.height(6.dp))
         Text("Private. Intelligent. Entirely on your phone.", color = Muted, fontSize = 15.sp, textAlign = TextAlign.Center)
         Spacer(Modifier.height(22.dp))
-        InfoCard(Icons.Default.Lock, "Nothing leaves your phone", "Gemma 4 and Whisper run on your phone's GPU and CPU. No account, no cloud, no tracking.")
+        InfoCard(Icons.Default.Lock, "Nothing leaves your phone", "The AI model and Whisper run on your phone's GPU and CPU. No account, no cloud, no tracking.")
         InfoCard(Icons.Default.Mic, "Talk or type", "Speak naturally in ${SupportedLanguage.entries.size - 1} languages, interrupt mid-sentence, or chat by text.")
         InfoCard(Icons.Default.CheckCircle, "Works offline", "Only web search and downloads use the internet, and only when you ask.")
     }
@@ -291,8 +293,11 @@ private fun LanguageStep(
 @Composable
 private fun ModelStep(uiState: AssistantUiState, viewModel: AssistantViewModel) {
     val context = LocalContext.current
+    val progress = uiState.modelDownload
+    // What the user tapped here; it becomes the app's model once it's on the phone.
+    var picked by rememberSaveable { mutableStateOf(progress.model?.takeIf { progress.isActive } ?: uiState.primaryModelChoice) }
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-        viewModel.startModelDownload()
+        viewModel.startModelDownload(picked)
     }
     val startDownloadWithNotification: () -> Unit = {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -300,18 +305,32 @@ private fun ModelStep(uiState: AssistantUiState, viewModel: AssistantViewModel) 
         ) {
             notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            viewModel.startModelDownload()
+            viewModel.startModelDownload(picked)
         }
     }
-    val progress = uiState.modelDownload
-    val ready = viewModel.areModelsReady() && progress.phase != Phase.PREPARING
-    val toDownload = remember(progress.phase) { viewModel.modelBytesToDownload() }
+    val busy = progress.isActive || uiState.isGemmaLoadingMemory
+    val ready = remember(picked, progress.phase, uiState.primaryModelChoice) { viewModel.areModelsReady(picked) } && !progress.isActive
+    val toDownload = remember(picked, progress.phase) { viewModel.modelBytesToDownload(picked) }
     val free = remember(progress.phase) { viewModel.freeStorageBytes() }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        StepTitle("On-device AI", "${uiState.primaryModelDisplayName} with Multi-Token Prediction answers your questions, Whisper understands your voice.")
+        StepTitle("On-device AI", "Pick the model that answers your questions. Whisper understands your voice. You can switch any time in Settings > AI Model.")
+        PrimaryLlmModel.entries.forEach { model ->
+            ModelCard(
+                model = model,
+                moodTheme = uiState.moodTheme,
+                selected = model == picked,
+                status = if (viewModel.isModelOnPhone(model)) "On this phone" else ModelDownloadManager.formatBytes(model.downloadSizeBytes),
+                modifier = Modifier
+                    .padding(vertical = 5.dp)
+                    .clickable(enabled = !busy) {
+                        picked = model
+                        if (viewModel.isModelOnPhone(model)) viewModel.switchPrimaryModel(model) else viewModel.rememberModelForSetup(model)
+                    }
+            )
+        }
         if (ready) {
-            InfoCard(Icons.Default.CheckCircle, "Models are ready", "${uiState.primaryModelDisplayName} (MTP) and speech recognition are stored on this phone.")
+            InfoCard(Icons.Default.CheckCircle, "Models are ready", "${picked.displayName} and speech recognition are stored on this phone.")
             return@Column
         }
         InfoCard(
@@ -336,9 +355,8 @@ private fun ModelStep(uiState: AssistantUiState, viewModel: AssistantViewModel) 
                 Text("Download models")
             }
             Phase.WAITING_FOR_WIFI -> {
-                Text("Connect to Wi-Fi, or switch off \"Wi-Fi only\" to use mobile data.", color = Color(0xFFFBBF24), fontSize = 13.sp)
-                Spacer(Modifier.height(8.dp))
-                Button(onClick = startDownloadWithNotification, modifier = Modifier.fillMaxWidth()) { Text("Try again") }
+                Text("Starts by itself on Wi-Fi. Switch off \"Wi-Fi only\" to use mobile data now.", color = Color(0xFFFBBF24), fontSize = 13.sp)
+                TextButton(onClick = { viewModel.cancelModelDownload() }) { Text("Pause", color = Muted) }
             }
             Phase.ERROR -> {
                 Text(progress.error ?: "Download failed", color = Color(0xFFF87171), fontSize = 13.sp)

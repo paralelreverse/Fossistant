@@ -62,6 +62,12 @@ data class PreviousChatSession(
     val updatedAtEpochMs: Long = 0L
 )
 
+/** Hold-to-talk dictation into the chat box: recording while the voice button is held, then transcribing. */
+enum class DictationPhase {
+    LISTENING,
+    TRANSCRIBING
+}
+
 data class AssistantUiState(
     val screenMode: AppScreenMode = AppScreenMode.OPEN_HOME,
     val isSideMenuOpen: Boolean = false,
@@ -70,6 +76,10 @@ data class AssistantUiState(
     val previousChats: List<PreviousChatSession> = emptyList(),
     val pendingAttachments: List<MediaAttachment> = emptyList(),
     val isListeningVoice: Boolean = false,
+    /** Hold-to-talk dictation in progress (null = none). */
+    val dictationPhase: DictationPhase? = null,
+    /** Words just dictated, waiting for the chat box to take them. */
+    val dictatedText: String? = null,
     val isVoiceMutedByUser: Boolean = false,
     val voiceRmsDb: Float = 0f,
     val ttsAudioLevel: Float = 0f,
@@ -422,6 +432,10 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                 if (!listening && _uiState.value.isListeningVoice && !sttEngine.isListening.value) {
                     _uiState.update { it.copy(isListeningVoice = false, voiceRmsDb = 0f) }
                 }
+                // Dictation stopped from elsewhere (app left, voice mode started) never delivers its words.
+                if (!listening && _uiState.value.dictationPhase != null) {
+                    _uiState.update { it.copy(dictationPhase = null, voiceRmsDb = 0f) }
+                }
             }
         }
         // Duplex barge-in: stop streaming the interrupted answer (TTS and the LLM are already stopped).
@@ -489,7 +503,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
 
     /** Zero-recomposition live audio level providers polled inside CosmicAiBlob's frame clock. */
     val voiceRmsProvider: () -> Float = {
-        if (_uiState.value.isListeningVoice) sttEngine.currentRmsDb.value else 0f
+        val state = _uiState.value
+        if (state.isListeningVoice || state.dictationPhase == DictationPhase.LISTENING) sttEngine.currentRmsDb.value else 0f
     }
     val ttsLevelProvider: () -> Float = {
         app.ttsEngine.ttsAudioLevel.value
@@ -1842,8 +1857,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         FossistantApp.gemmaVoiceInput = enabled
         FossistantApp.savePreferences(getApplication())
         app.gemmaEngine.nativeVoiceInput = enabled
-        sttEngine.audioToGemma = enabled
-        if (enabled) viewModelScope.launch { sttEngine.releaseWhisper() }
+        sttEngine.audioToGemma = FossistantApp.voiceGoesToModel
+        if (FossistantApp.voiceGoesToModel) viewModelScope.launch { sttEngine.releaseWhisper() }
         _uiState.update { it.copy(gemmaVoiceInput = enabled) }
         org.fossistant.assistant.util.AppLogger.i("AssistantViewModel", "Gemma voice input switched ${if (enabled) "on" else "off"} by the user")
     }
@@ -2092,7 +2107,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             }
             return
         }
-        if (modality == MediaModality.AUDIO && !FossistantApp.gemmaVoiceInput) {
+        if (modality == MediaModality.AUDIO && !FossistantApp.voiceGoesToModel) {
             viewModelScope.launch {
                 val transcript = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     val pcm = org.fossistant.assistant.engine.MultimodalChunkProcessor(ctx).decodeAudioUriTo16kMonoPcm(uri)
@@ -2264,6 +2279,31 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         )
     }
 
+    /**
+     * Hold-to-talk dictation into the chat box (the voice button is being held): records until
+     * [finishHoldDictation], then puts the words in [AssistantUiState.dictatedText]. Never sends them.
+     */
+    fun startHoldDictation() {
+        if (_uiState.value.dictationPhase != null) return
+        app.ttsEngine.stop()
+        _uiState.update { it.copy(dictationPhase = DictationPhase.LISTENING, dictatedText = null) }
+        sttEngine.startHoldToTalk(viewModelScope, _uiState.value.selectedLanguage) { words ->
+            _uiState.update { it.copy(dictationPhase = null, dictatedText = words.takeIf { w -> w.isNotBlank() }) }
+        }
+    }
+
+    /** The voice button was let go: transcribe what was said. */
+    fun finishHoldDictation() {
+        if (_uiState.value.dictationPhase != DictationPhase.LISTENING) return
+        _uiState.update { it.copy(dictationPhase = DictationPhase.TRANSCRIBING) }
+        sttEngine.finishHoldToTalk()
+    }
+
+    /** The chat box took the dictated words. */
+    fun consumeDictatedText() {
+        _uiState.update { it.copy(dictatedText = null) }
+    }
+
     fun updateVoiceRms(rmsDb: Float) {
         _uiState.update { it.copy(voiceRmsDb = rmsDb.coerceAtLeast(0f)) }
     }
@@ -2317,41 +2357,88 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
 
     // ---- First-launch setup & model download ----
 
-    /** Gemma (MTP) and the chosen Whisper model are both in private storage. */
-    fun areModelsReady(): Boolean =
-        app.gemmaEngine.isModelAvailable(FossistantApp.primaryModelChoice) &&
+    /** The chosen language model and Whisper model are both in private storage. */
+    fun areModelsReady(model: PrimaryLlmModel = FossistantApp.primaryModelChoice): Boolean =
+        app.gemmaEngine.isModelAvailable(model) &&
             (app.modelDownloads.isWhisperReady(FossistantApp.whisperModelChoice) ||
                 org.fossistant.assistant.util.BundledModels.contains(getApplication(), FossistantApp.whisperModelChoice.filename))
 
-    fun modelBytesToDownload(): Long = app.modelDownloads.missingBytes(FossistantApp.primaryModelChoice, FossistantApp.whisperModelChoice)
+    fun modelBytesToDownload(model: PrimaryLlmModel = FossistantApp.primaryModelChoice): Long =
+        app.modelDownloads.missingBytes(model, FossistantApp.whisperModelChoice)
 
     fun freeStorageBytes(): Long = app.modelDownloads.freeBytes()
 
     fun setDownloadOverWifiOnly(enabled: Boolean) {
         FossistantApp.downloadOverWifiOnly = enabled
         FossistantApp.savePreferences(getApplication())
+        app.modelDownloads.setWifiOnly(enabled)
         _uiState.update { it.copy(downloadOverWifiOnly = enabled) }
     }
 
-    fun startModelDownload() {
+    /**
+     * Downloads [model] (by default the one whose download failed, else the current one) and Whisper if they're
+     * missing, then loads them, so LiteRT builds this phone's GPU programs now and not on the first question.
+     */
+    fun startModelDownload(model: PrimaryLlmModel = failedDownload() ?: FossistantApp.primaryModelChoice) {
         app.modelDownloads.start(
-            model = FossistantApp.primaryModelChoice,
+            model = model,
             whisper = FossistantApp.whisperModelChoice,
             wifiOnly = FossistantApp.downloadOverWifiOnly
         ) {
-            // Load both engines in parallel so LiteRT builds this phone's GPU programs now, not on the first question.
-            kotlinx.coroutines.coroutineScope {
-                launch { app.gemmaEngine.ensureInitialized() }
-                launch {
-                    if (!FossistantApp.gemmaVoiceInput) {
-                        app.sttEngine.switchModel(FossistantApp.whisperModelChoice)
-                    }
-                }
+            // The app switches, not this screen, so it also happens when the download ends in the background.
+            if (!app.switchPrimaryModel(model)) {
+                throw IllegalStateException(
+                    if (app.gemmaEngine.activeModel != model) stillAnsweringMessage(model)
+                    else "${model.displayName} couldn't start: ${app.gemmaEngine.lastEngineError}"
+                )
             }
         }
     }
 
+    private fun stillAnsweringMessage(model: PrimaryLlmModel) =
+        "${app.gemmaEngine.activeModel.displayName} was still answering, so it wasn't switched to ${model.displayName}. Try again."
+
+    private fun failedDownload(): PrimaryLlmModel? =
+        app.modelDownloads.progress.value.takeIf { it.phase == org.fossistant.assistant.engine.ModelDownloadManager.Phase.ERROR }?.model
+
     fun cancelModelDownload() = app.modelDownloads.cancel()
+
+    // ---- Choosing the language model (Settings > AI Model) ----
+
+    /** [model] can be used right away: on the phone, or inside this APK. */
+    fun isModelOnPhone(model: PrimaryLlmModel): Boolean = app.gemmaEngine.isModelAvailable(model)
+
+    /**
+     * Any model on the phone but the one in use, and any half-finished download. A model inside this APK would be
+     * unpacked again on the next start, so deleting it frees nothing.
+     */
+    fun canDeleteModel(model: PrimaryLlmModel): Boolean =
+        modelBytesOnPhone(model) > 0L &&
+            (model != FossistantApp.primaryModelChoice || !app.modelDownloads.isPrimaryReady(model)) &&
+            !org.fossistant.assistant.util.BundledModels.contains(getApplication(), model.filename)
+
+    fun modelBytesOnPhone(model: PrimaryLlmModel): Long = app.modelDownloads.bytesOnPhone(model)
+
+    fun modelBytesMissing(model: PrimaryLlmModel): Long = app.modelDownloads.primaryMissingBytes(model)
+
+    /** Uses [model]: switches at once when it's on the phone, otherwise downloads it first. The chat stays. */
+    fun chooseModel(model: PrimaryLlmModel) {
+        if (isModelOnPhone(model)) switchPrimaryModel(model) else startModelDownload(model)
+    }
+
+    /** Setup, before any model is on the phone: remembers the pick, so "Later" downloads that one too. */
+    fun rememberModelForSetup(model: PrimaryLlmModel) {
+        if (isModelOnPhone(FossistantApp.primaryModelChoice) || app.modelDownloads.isRunning) return
+        FossistantApp.primaryModelChoice = model
+        app.gemmaEngine.activeModel = model
+        FossistantApp.savePreferences(getApplication())
+    }
+
+    fun deleteModel(model: PrimaryLlmModel) {
+        if (canDeleteModel(model)) app.modelDownloads.delete(model)
+    }
+
+    fun requestModelImport(model: PrimaryLlmModel) = _uiState.update { it.copy(modelImportRequest = model) }
 
     fun setAiName(name: String) = updateAiIdentityAndPersonality(aiName = name)
 
@@ -2366,14 +2453,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         if (_uiState.value.primaryModelChoice == model && _uiState.value.isGemmaLoadedInRam) {
             return
         }
-        if (!app.gemmaEngine.isModelAvailable(model)) {
-            _uiState.update { it.copy(modelImportRequest = model) }
-            return
-        }
         activeGenerationJob?.cancel()
         app.gemmaEngine.cancelCurrentGeneration()
-        FossistantApp.primaryModelChoice = model
-        FossistantApp.savePreferences(getApplication())
         _uiState.update {
             it.copy(
                 primaryModelChoice = model,
@@ -2387,8 +2468,10 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             var err: String? = null
             try {
-                val success = app.gemmaEngine.switchModel(model)
-                if (!success) err = app.gemmaEngine.lastEngineError
+                val success = app.switchPrimaryModel(model)
+                if (!success) {
+                    err = if (app.gemmaEngine.activeModel != model) stillAnsweringMessage(model) else app.gemmaEngine.lastEngineError
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (t: Throwable) {
@@ -2399,8 +2482,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                 val memStatus = app.gemmaEngine.memoryStatus.value
                 _uiState.update {
                     it.copy(
-                        primaryModelChoice = model,
-                        primaryModelDisplayName = model.displayName,
+                        primaryModelChoice = FossistantApp.primaryModelChoice,
+                        primaryModelDisplayName = FossistantApp.primaryModelChoice.displayName,
                         isGemmaLoadingMemory = false,
                         gemmaMemoryStatus = memStatus,
                         isGemmaLoadedInRam = isLoaded,

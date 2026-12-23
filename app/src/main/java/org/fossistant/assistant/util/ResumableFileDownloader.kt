@@ -77,6 +77,8 @@ object ResumableFileDownloader {
                         coroutineContext.ensureActive()
                         val read = input.read(buffer)
                         if (read < 0) break
+                        // Paused while waiting for data: these bytes must not land in a file that's being resumed.
+                        coroutineContext.ensureActive()
                         out.write(buffer, 0, read)
                         written += read
                         windowBytes += read

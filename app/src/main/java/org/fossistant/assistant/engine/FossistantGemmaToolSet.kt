@@ -559,7 +559,7 @@ class FossistantGemmaToolSet(
             ToolExecutionResult(toolName, false, "Failed: ${t.message ?: t::class.simpleName}")
         }
         onToolFinished(result.copy(toolName = toolName, displayDetail = detail?.takeIf { it.isNotBlank() } ?: result.displayDetail))
-        val text = (result.rawPayload?.takeIf { it.isNotBlank() } ?: result.summary).take(MAX_RESULT_CHARS)
+        val text = DeviceAndWebToolExecutor.clipAtWord(result.rawPayload?.takeIf { it.isNotBlank() } ?: result.summary, MAX_RESULT_CHARS)
         if (result.success && !result.awaitingConfirmation && reply.isNotBlank()) onInstantReply(reply.trim())
         return if (result.success) text else "Error: $text"
     }

@@ -46,7 +46,7 @@ class PhotoSearch(private val client: OkHttpClient) {
                 "&piprop=thumbnail&pithumbsize=400&pilimit=$MAX_PHOTOS",
             deadline, WIKIPEDIA_AGENT
         ) ?: return emptyList()
-        return parseWikipedia(json)
+        return parseWikipedia(json, query)
     }
 
     /** The body of a GET, or null on an HTTP error or once [deadline] has passed. */
@@ -96,12 +96,17 @@ class PhotoSearch(private val client: OkHttpClient) {
             }.distinctBy { it.pageUrl.ifBlank { it.imageUrl } }.take(MAX_PHOTOS)
         }
 
-        /** Lead images of the Wikipedia articles a search found, in search order. */
-        fun parseWikipedia(json: String): List<VisualPhoto> {
+        /**
+         * Lead images of the Wikipedia articles a search found, in search order, from articles the [query] names
+         * only. A search finds related articles too ("Lewis Hamilton net worth" also finds Max Verstappen), and their
+         * photos would show the wrong person.
+         */
+        fun parseWikipedia(json: String, query: String): List<VisualPhoto> {
             val pages = ((parse(json) as? JsonObject)?.get("query") as? JsonObject)?.get("pages") as? JsonArray
                 ?: return emptyList()
             return pages.mapNotNull { it as? JsonObject }
                 .sortedBy { (it["index"] as? JsonPrimitive)?.intOrNull ?: Int.MAX_VALUE }
+                .filter { page -> queryNamesArticle(query, page.string("title").orEmpty()) }
                 .mapNotNull { page ->
                     val image = (page["thumbnail"] as? JsonObject)?.string("source") ?: return@mapNotNull null
                     VisualPhoto(
@@ -113,6 +118,33 @@ class PhotoSearch(private val client: OkHttpClient) {
                 }
                 .take(MAX_PHOTOS)
         }
+
+        /**
+         * Whether [query] names the article [title]: every word of the title (without "(film)"-style notes and
+         * small words like "the") is in the query, plurals and accents aside ("red pandas" names "Red panda",
+         * "beyonce" names "Beyoncé").
+         */
+        fun queryNamesArticle(query: String, title: String): Boolean {
+            val queryWords = words(query)
+            val titleWords = words(title.replace(Regex("\\s*\\([^)]*\\)"), "")).filterNot { it in SMALL_WORDS }
+            if (titleWords.isEmpty()) return false
+            return titleWords.all { word -> queryWords.any { sameWord(it, word) } }
+        }
+
+        /** The same word, or the same word with a short ending ("panda" and "pandas"). */
+        private fun sameWord(a: String, b: String): Boolean {
+            if (a == b) return true
+            val (short, long) = if (a.length <= b.length) a to b else b to a
+            return short.length >= 3 && long.length - short.length <= 2 && long.startsWith(short)
+        }
+
+        private fun words(text: String): List<String> =
+            java.text.Normalizer.normalize(text.lowercase(), java.text.Normalizer.Form.NFD)
+                .replace(Regex("\\p{Mn}+"), "")
+                .split(Regex("[^\\p{L}\\p{N}]+"))
+                .filter { it.isNotEmpty() }
+
+        private val SMALL_WORDS = setOf("the", "a", "an", "of", "and", "in", "on", "at", "de", "la", "le", "von", "van")
 
         private fun parse(json: String) = runCatching { Json.parseToJsonElement(json) }.getOrNull()
 

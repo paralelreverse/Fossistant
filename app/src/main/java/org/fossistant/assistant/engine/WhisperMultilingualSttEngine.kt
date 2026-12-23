@@ -218,6 +218,8 @@ class WhisperMultilingualSttEngine(
         private const val SPECULATIVE_DECODE_AFTER_MS = 300L // start decoding this long into a pause
         private const val HARD_BARGE_IN_VOICED_MS = 1500L // sustained speech over TTS = real interruption (a long "hmmm" isn't)
         private const val MIN_UTTERANCE_VOICED_MS = 128L  // shorter bursts are clicks/coughs, not speech
+        /** Longest hold-to-talk dictation; Whisper reads 30 s at a time. */
+        private const val MAX_HOLD_TO_TALK_SECONDS = 30
 
         /** Gemma voice input has no words to judge a pause by: wait this long after speech ends (generous). */
         internal const val GEMMA_END_OF_SPEECH_MS = 1500L
@@ -966,8 +968,6 @@ class WhisperMultilingualSttEngine(
             delay(60)
             if (!sendAudio) ensureNativeWhisperInitialized()
 
-            val minBufSize = AudioRecord.getMinBufferSize(SAMPLE_RATE_HZ, CHANNEL_CONFIG, AUDIO_FORMAT)
-            val bufferSize = maxOf(minBufSize * 2, 8192)
             var audioRecord: AudioRecord? = null
             var echoCanceler: AcousticEchoCanceler? = null
             var noiseSuppressor: NoiseSuppressor? = null
@@ -983,30 +983,9 @@ class WhisperMultilingualSttEngine(
 
             try {
                 // Primary source: VOICE_COMMUNICATION for hardware Acoustic Echo Cancellation (AEC)
-                audioRecord = runCatching {
-                    AudioRecord(
-                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                        SAMPLE_RATE_HZ,
-                        CHANNEL_CONFIG,
-                        AUDIO_FORMAT,
-                        bufferSize
-                    )
-                }.getOrNull()
+                audioRecord = openMicrophone(MediaRecorder.AudioSource.VOICE_COMMUNICATION, MediaRecorder.AudioSource.MIC)
 
-                if (audioRecord == null || audioRecord.state != AudioRecord.STATE_INITIALIZED) {
-                    runCatching { audioRecord?.release() }
-                    audioRecord = runCatching {
-                        AudioRecord(
-                            MediaRecorder.AudioSource.MIC,
-                            SAMPLE_RATE_HZ,
-                            CHANNEL_CONFIG,
-                            AUDIO_FORMAT,
-                            bufferSize
-                        )
-                    }.getOrNull()
-                }
-
-                if (audioRecord == null || audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+                if (audioRecord == null) {
                     val err = "Microphone hardware busy or failed to initialize AudioRecord."
                     _lastError.value = err
                     withContext(Dispatchers.Main) {
@@ -1635,6 +1614,126 @@ class WhisperMultilingualSttEngine(
             systemRecognizer?.destroy()
         } catch (_: Throwable) {}
         systemRecognizer = null
+    }
+
+    /** The first of [sources] that opens as a 16 kHz mono recorder, or null when the microphone is busy. */
+    private fun openMicrophone(vararg sources: Int): AudioRecord? {
+        val bufferSize = maxOf(AudioRecord.getMinBufferSize(SAMPLE_RATE_HZ, CHANNEL_CONFIG, AUDIO_FORMAT) * 2, 8192)
+        for (source in sources) {
+            val record = runCatching { AudioRecord(source, SAMPLE_RATE_HZ, CHANNEL_CONFIG, AUDIO_FORMAT, bufferSize) }.getOrNull()
+            if (record?.state == AudioRecord.STATE_INITIALIZED) return record
+            runCatching { record?.release() }
+        }
+        return null
+    }
+
+    /** Set by [finishHoldToTalk]: the held dictation stops recording and is transcribed. */
+    private val holdToTalkReleased = AtomicBoolean(false)
+
+    /**
+     * Push-to-talk dictation for the chat box: records while the user holds the voice button, with no end-of-speech
+     * detection, until [finishHoldToTalk]; then Whisper transcribes everything said and [onFinalResult] gets the
+     * words ("" when nothing was said). Always Whisper, even with Gemma voice input on, since the words go into the
+     * text field. [stopListening] cancels it without a result.
+     */
+    fun startHoldToTalk(scope: CoroutineScope, language: SupportedLanguage, onFinalResult: (String) -> Unit) {
+        val appContext = context
+        if (appContext == null ||
+            ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) {
+            onFinalResult("")
+            return
+        }
+        org.fossistant.assistant.util.AppLogger.i("WhisperEngine", "Hold-to-talk dictation started (language=${language.code})")
+        val sessionId = sessionCounter.incrementAndGet()
+        val previousJob = recordingJob
+        previousJob?.cancel()
+        stopSystemRecognizer()
+        holdToTalkReleased.set(false)
+        isActiveSttSession = true
+        _isListening.value = true
+        _lastError.value = null
+        isRecording.set(true)
+
+        val job = scope.launch(ioDispatcher) {
+            previousJob?.cancelAndJoin()
+            if (!isCurrentSession(sessionId)) return@launch
+            // Whisper loads while the user speaks; the wake-word service needs a moment to free the microphone.
+            val whisperReady = async { ensureNativeWhisperInitialized() }
+            delay(60)
+            val samples = ShortArray(SAMPLE_RATE_HZ * MAX_HOLD_TO_TALK_SECONDS)
+            var count = 0
+            var voicedMs = 0L
+            var peakDb = 0f
+            val vad = DeepVocalActivityDetector()
+            var recorder: AudioRecord? = null
+            try {
+                recorder = openMicrophone(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)
+                    ?: throw IllegalStateException("the microphone is busy")
+                recorder.startRecording()
+                val frame = ShortArray(FRAME_SAMPLES)
+                val frameMs = FRAME_SAMPLES * 1000L / SAMPLE_RATE_HZ
+                while (isActive && isCurrentSession(sessionId) && !holdToTalkReleased.get() && count < samples.size) {
+                    val read = recorder.read(frame, 0, minOf(frame.size, samples.size - count))
+                    if (read < 0) throw IllegalStateException("AudioRecord.read failed ($read)")
+                    if (read == 0) continue
+                    System.arraycopy(frame, 0, samples, count, read)
+                    count += read
+                    val level = vad.processFrame(frame, read)
+                    _currentRmsDb.value = level.rmsDb
+                    _normalizedAudioLevel.value = ((level.filteredRmsDb - 26f) / 48f).coerceIn(0f, 1f)
+                    if (level.isVoice) {
+                        voicedMs += frameMs
+                        peakDb = maxOf(peakDb, level.filteredRmsDb)
+                    }
+                }
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                _lastError.value = "Dictation failed: ${t.message}"
+                org.fossistant.assistant.util.AppLogger.w("WhisperEngine", "Hold-to-talk recording failed: ${t.message}")
+                count = 0
+            } finally {
+                runCatching {
+                    recorder?.stop()
+                    recorder?.release()
+                }
+                if (isCurrentSession(sessionId)) {
+                    _currentRmsDb.value = 0f
+                    _normalizedAudioLevel.value = 0f
+                    isRecording.set(false)
+                    isActiveSttSession = false
+                }
+            }
+            if (!isCurrentSession(sessionId)) return@launch
+            val transcript = when {
+                count == 0 || voicedMs < MIN_UTTERANCE_VOICED_MS -> ""
+                !whisperReady.await() -> ""
+                else -> {
+                    val cleaned = cleanWhisperArtifacts(transcribePcm16(samples, count, language))
+                    if (isWhisperHallucination(cleaned, peakDb - vad.ambientNoiseFloorDb)) "" else cleaned
+                }
+            }
+            org.fossistant.assistant.util.AppLogger.i(
+                "WhisperEngine",
+                "Hold-to-talk: ${count * 1000L / SAMPLE_RATE_HZ} ms recorded, $voicedMs ms voiced -> '${org.fossistant.assistant.util.AppLogger.userText(transcript)}'"
+            )
+            withContext(Dispatchers.Main) {
+                if (isCurrentSession(sessionId)) onFinalResult(transcript)
+            }
+        }
+        recordingJob = job
+        job.invokeOnCompletion {
+            if (isCurrentSession(sessionId)) {
+                isRecording.set(false)
+                isActiveSttSession = false
+                _isListening.value = false
+            }
+        }
+    }
+
+    /** The user let go of the voice button: stop recording and transcribe the held dictation. */
+    fun finishHoldToTalk() {
+        holdToTalkReleased.set(true)
     }
 
     /**

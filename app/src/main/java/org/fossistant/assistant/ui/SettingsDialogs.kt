@@ -63,6 +63,7 @@ import org.fossistant.assistant.model.BlobMoodTheme
 import org.fossistant.assistant.model.FastTtsVoiceProfile
 import org.fossistant.assistant.model.HardwareInferenceBackend
 import org.fossistant.assistant.model.MemoryFact
+import org.fossistant.assistant.engine.ModelDownloadManager
 import org.fossistant.assistant.model.PrimaryLlmModel
 import org.fossistant.assistant.model.ResponseLengthPreference
 import org.fossistant.assistant.model.SupportedLanguage
@@ -897,6 +898,206 @@ internal fun IntegrationsDialog(
     )
 }
 
+/**
+ * Settings > AI Model: pick the language model. One card per model with what it can do and where it is; a model
+ * that isn't on the phone downloads first and is switched to when it's ready.
+ */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+internal fun AiModelDialog(
+    uiState: AssistantUiState,
+    isOnPhone: (PrimaryLlmModel) -> Boolean,
+    canDelete: (PrimaryLlmModel) -> Boolean,
+    missingBytes: (PrimaryLlmModel) -> Long,
+    bytesOnPhone: (PrimaryLlmModel) -> Long,
+    freeBytes: () -> Long,
+    onChoose: (PrimaryLlmModel) -> Unit,
+    onPause: () -> Unit,
+    onImport: (PrimaryLlmModel) -> Unit,
+    onDelete: (PrimaryLlmModel) -> Unit,
+    onSetWifiOnly: (Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val moodTheme = uiState.moodTheme
+    val download = uiState.modelDownload
+    var confirmDelete by remember { mutableStateOf<PrimaryLlmModel?>(null) }
+    var deletions by remember { mutableIntStateOf(0) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF101420),
+        title = { Text("AI Model", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp) },
+        text = {
+            Column(
+                modifier = Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    "Your chat, memory and settings stay the same when you switch.",
+                    color = Color(0xFF94A3B8),
+                    fontSize = 12.sp
+                )
+                PrimaryLlmModel.entries.forEach { model ->
+                    // Read again when a download changes phase, an import ends or a model was deleted.
+                    val importing = uiState.modelImportProgress != null
+                    val onPhone = remember(model, download.phase, deletions, importing) { isOnPhone(model) }
+                    val deletable = remember(model, download.phase, deletions, importing, uiState.primaryModelChoice) { canDelete(model) }
+                    val missing = remember(model, download.phase, deletions, importing) { missingBytes(model) }
+                    ModelCard(
+                        model = model,
+                        moodTheme = moodTheme,
+                        selected = model == uiState.primaryModelChoice,
+                        status = when {
+                            model == uiState.primaryModelChoice && uiState.isGemmaLoadingMemory -> "Loading…"
+                            model == uiState.primaryModelChoice && onPhone -> "In use"
+                            onPhone -> "On this phone"
+                            missing < model.downloadSizeBytes -> "${ModelDownloadManager.formatBytes(missing)} left to download"
+                            else -> "${ModelDownloadManager.formatBytes(model.downloadSizeBytes)} download"
+                        }
+                    ) {
+                        if (download.model == model && download.isActive) {
+                            ModelDownloadProgress(download, moodTheme, onPause)
+                        } else {
+                            if (download.model == model && download.phase == ModelDownloadManager.Phase.ERROR) {
+                                Text(download.error ?: "Download failed", color = Color(0xFFF87171), fontSize = 12.sp)
+                            }
+                            // Wraps: "Resume download", "From file" and "Delete" don't fit one line on a narrow phone.
+                            androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                val busy = download.isActive || uiState.isGemmaLoadingMemory
+                                if (!onPhone) {
+                                    TextButton(enabled = !busy, onClick = { onChoose(model) }) {
+                                        Text(
+                                            if (missing < model.downloadSizeBytes) "Resume download" else "Download and use",
+                                            color = if (busy) Color(0xFF64748B) else moodTheme.secondaryAccent,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                    TextButton(enabled = !busy, onClick = { onImport(model) }) {
+                                        Text("From file", color = Color(0xFF94A3B8))
+                                    }
+                                } else if (model != uiState.primaryModelChoice) {
+                                    TextButton(enabled = !busy, onClick = { onChoose(model) }) {
+                                        Text(
+                                            "Use this model",
+                                            color = if (busy) Color(0xFF64748B) else moodTheme.secondaryAccent,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                                if (deletable) {
+                                    TextButton(enabled = !busy, onClick = { confirmDelete = model }) {
+                                        Text("Delete", color = Color(0xFFF87171))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Download over Wi-Fi only", color = Color.White, fontSize = 13.sp)
+                        Text(
+                            "${ModelDownloadManager.formatBytes(remember(download.phase, deletions, uiState.modelImportProgress != null) { freeBytes() })} free on this phone",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 11.sp
+                        )
+                    }
+                    Switch(checked = uiState.downloadOverWifiOnly, onCheckedChange = onSetWifiOnly)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done", color = moodTheme.secondaryAccent, fontWeight = FontWeight.Bold) }
+        }
+    )
+
+    confirmDelete?.let { model ->
+        AlertDialog(
+            onDismissRequest = { confirmDelete = null },
+            containerColor = Color(0xFF101420),
+            title = { Text("Delete ${model.displayName}?", color = Color.White, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "This frees ${ModelDownloadManager.formatBytes(remember(model) { bytesOnPhone(model) })}. You can download it again later.",
+                    color = Color(0xFFE2E8F0),
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDelete(model)
+                    deletions++
+                    confirmDelete = null
+                }) { Text("Delete", color = Color(0xFFF87171)) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Cancel", color = Color(0xFF94A3B8)) } }
+        )
+    }
+}
+
+/** A language model's card: name, [status], description and what it can do; [actions] go below. */
+@Composable
+internal fun ModelCard(
+    model: PrimaryLlmModel,
+    moodTheme: BlobMoodTheme,
+    selected: Boolean,
+    status: String,
+    modifier: Modifier = Modifier,
+    actions: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit = {}
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (selected) moodTheme.coreNebulaColor else Color(0xFF161B26))
+            .border(1.2.dp, if (selected) moodTheme.secondaryAccent else Color(0xFF263042), RoundedCornerShape(14.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(model.displayName, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            Text(status, color = if (selected) moodTheme.secondaryAccent else Color(0xFF94A3B8), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Text(model.detailedExplanation, color = Color(0xFFCBD5E1), fontSize = 12.sp, lineHeight = 16.sp)
+        Text(
+            listOfNotNull(
+                "Phone actions",
+                "Photos".takeIf { model.supportsVision },
+                "Reasoning".takeIf { model.supportsThinking },
+                "Voice input".takeIf { model.supportsAudio },
+                "Faster replies (MTP)".takeIf { model.hasMtpDrafter }
+            ).joinToString("  •  "),
+            color = Color(0xFF94A3B8),
+            fontSize = 11.sp
+        )
+        actions()
+    }
+}
+
+@Composable
+private fun ModelDownloadProgress(download: ModelDownloadManager.Progress, moodTheme: BlobMoodTheme, onPause: () -> Unit) {
+    val downloading = download.phase == ModelDownloadManager.Phase.DOWNLOADING
+    Text(
+        when (download.phase) {
+            ModelDownloadManager.Phase.WAITING_FOR_WIFI -> "Waiting for Wi-Fi"
+            ModelDownloadManager.Phase.VERIFYING -> "Checking ${download.label}"
+            ModelDownloadManager.Phase.PREPARING -> "Getting it ready for this phone (once, up to a minute)"
+            else -> "${ModelDownloadManager.formatBytes(download.downloadedBytes)} of ${ModelDownloadManager.formatBytes(download.totalBytes)}" +
+                if (download.bytesPerSecond > 0) "  •  ${ModelDownloadManager.formatBytes(download.bytesPerSecond)}/s" else ""
+        },
+        color = Color(0xFFE2E8F0),
+        fontSize = 12.sp
+    )
+    if (downloading) {
+        LinearProgressIndicator(progress = { download.fraction }, modifier = Modifier.fillMaxWidth(), color = moodTheme.secondaryAccent)
+    } else {
+        LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = moodTheme.secondaryAccent)
+    }
+    if (downloading || download.phase == ModelDownloadManager.Phase.WAITING_FOR_WIFI) {
+        TextButton(onClick = onPause) { Text("Pause", color = Color(0xFF94A3B8)) }
+    }
+}
+
 /** Explains how to get an imported model onto the phone and opens the file picker. */
 @Composable
 internal fun ModelImportDialog(
@@ -911,13 +1112,12 @@ internal fun ModelImportDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "${model.displayName} (${model.ramBadge}) isn't in this APK. Copy " +
-                        "${model.filename} to the phone once (for example into Downloads) and choose it here. " +
-                        "It's kept across every app update.",
+                    "Already have ${model.filename} (${ModelDownloadManager.formatBytes(model.downloadSizeBytes)})? Copy it to " +
+                        "the phone, for example into Downloads, and choose it here. It's kept across every app update.",
                     color = Color(0xFFE2E8F0),
                     fontSize = 13.sp
                 )
-                Text("Source: ${model.sourceUrl}", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                if (model.sourceUrl.isNotBlank()) Text("Source: ${model.sourceUrl}", color = Color(0xFF94A3B8), fontSize = 12.sp)
                 Text(
                     "Or push it with adb to /sdcard/Android/data/org.fossistant.assistant/files/models/",
                     color = Color(0xFF94A3B8),
@@ -1420,6 +1620,7 @@ internal fun ModelContextInspectorDialog(
     uiState: AssistantUiState,
     onUnloadModel: () -> Unit,
     onCompressContext: () -> Unit,
+    onSwitchModel: () -> Unit,
     onOpenHardwareSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1544,11 +1745,15 @@ internal fun ModelContextInspectorDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = {
-                onDismiss()
-                onOpenHardwareSettings()
-            }) {
-                Text("Tune Inference", color = Color(0xFFCBD5E1))
+            Row {
+                TextButton(onClick = {
+                    onDismiss()
+                    onSwitchModel()
+                }) { Text("Switch Model", color = Color(0xFFCBD5E1)) }
+                TextButton(onClick = {
+                    onDismiss()
+                    onOpenHardwareSettings()
+                }) { Text("Tune", color = Color(0xFFCBD5E1)) }
             }
         }
     )

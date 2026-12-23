@@ -759,6 +759,9 @@ class DeviceAndWebToolExecutor(
     }
 
     fun setAlarm(hour: Int, minute: Int, label: String): ToolExecutionResult {
+        if (hour !in 0..23 || minute !in 0..59) {
+            return ToolExecutionResult("set_alarm", false, "$hour:${minute.toString().padStart(2, '0')} isn't a time of day, so no alarm was set.")
+        }
         if (context == null) {
             return ToolExecutionResult("set_alarm", true, "Set alarm for %02d:%02d (%s)".format(hour, minute, label))
         }
@@ -778,6 +781,10 @@ class DeviceAndWebToolExecutor(
     }
 
     fun setTimer(seconds: Int, label: String): ToolExecutionResult {
+        // Clock apps take timers from a second up to a day.
+        if (seconds !in 1..86_400) {
+            return ToolExecutionResult("set_timer", false, "A timer needs between 1 second and 24 hours, so none was started.")
+        }
         if (context == null) {
             return ToolExecutionResult("set_timer", true, "Set timer for ${seconds}s ($label)")
         }
@@ -990,7 +997,10 @@ class DeviceAndWebToolExecutor(
     }
 
     /**
-     * Local Web Search tool for Gemma 4 E2B QAT (scrapes DuckDuckGo Lite/HTML without API keys).
+     * Web search without API keys: Brave Search's results page, then DuckDuckGo's, then Wikipedia's search API
+     * (DuckDuckGo often answers with a bot check instead of results; Brave copes with misheard queries). Gemma
+     * gets the results with a short note to answer from them; when every source fails it is told so, instead of
+     * an empty result it would answer from memory as if it had searched.
      */
     suspend fun searchWebLocal(query: String): ToolExecutionResult = withContext(ioDispatcher) {
         if (query.isBlank()) {
@@ -999,72 +1009,15 @@ class DeviceAndWebToolExecutor(
         org.fossistant.assistant.util.AppLogger.i("DeviceAndWebToolExecutor", "Executing web search: '${org.fossistant.assistant.util.AppLogger.userText(query)}'")
         // Photos load next to the text results and give up after a few seconds, so they never hold the answer up long.
         val photos = if (context != null && PhotoSearch.isAppropriate(query)) async { photoSearch.find(query) } else null
-        val result = try {
-            val encoded = URLEncoder.encode(query, "UTF-8")
-            val request = Request.Builder()
-                .url("https://html.duckduckgo.com/html/?q=$encoded")
-                .header("User-Agent", "Mozilla/5.0 (Android 15; Mobile; rv:130.0) Gecko/130.0 Firefox/130.0")
-                .build()
-
-            var snippets = emptyList<String>()
-
-            httpClient.newCall(request).execute().use { response ->
-                val html = org.fossistant.assistant.util.SharedHttp.readCappedText(response.body, maxBytes = 512 * 1024)
-                val doc = Jsoup.parse(html)
-                snippets = doc.select(".result, .web-result").take(4).mapNotNull { element ->
-                    val title = element.select(".result__title, .result__a").text().trim()
-                    val snippet = element.select(".result__snippet").text().trim()
-                    val link = element.select(".result__url").text().trim()
-                    if (title.isNotBlank() || snippet.isNotBlank()) {
-                        "$title ($link): $snippet".trim()
-                    } else null
-                }.mapIndexed { index, s -> "${index + 1}. $s" }
-            }
-
-            // Fallback to DuckDuckGo Lite if standard HTML had no results
-            if (snippets.isEmpty()) {
-                val liteRequest = Request.Builder()
-                    .url("https://lite.duckduckgo.com/lite/?q=$encoded")
-                    .header("User-Agent", "Mozilla/5.0 (Android 15; Mobile)")
-                    .build()
-                httpClient.newCall(liteRequest).execute().use { response ->
-                    val html = org.fossistant.assistant.util.SharedHttp.readCappedText(response.body, maxBytes = 512 * 1024)
-                    val doc = Jsoup.parse(html)
-                    val rows = doc.select("tr")
-                    val liteResults = mutableListOf<String>()
-                    var currentTitle = ""
-                    var currentUrl = ""
-                    for (row in rows) {
-                        val linkElem = row.selectFirst("a.result-link")
-                        if (linkElem != null) {
-                            currentTitle = linkElem.text().trim()
-                            currentUrl = linkElem.attr("href").trim()
-                        }
-                        val snippetElem = row.selectFirst("td.result-snippet")
-                        if (snippetElem != null && currentTitle.isNotBlank()) {
-                            val snip = snippetElem.text().trim()
-                            liteResults.add("${liteResults.size + 1}. $currentTitle ($currentUrl): $snip")
-                            currentTitle = ""
-                            if (liteResults.size >= 4) break
-                        }
-                    }
-                    if (liteResults.isNotEmpty()) {
-                        snippets = liteResults
-                    }
-                }
-            }
-
-            if (snippets.isEmpty()) {
-                org.fossistant.assistant.util.AppLogger.w("DeviceAndWebToolExecutor", "No web results returned for '${org.fossistant.assistant.util.AppLogger.userText(query)}'")
-                ToolExecutionResult("search_web", false, "No web results found for '$query'.")
-            } else {
-                val combined = snippets.joinToString("\n")
-                org.fossistant.assistant.util.AppLogger.i("DeviceAndWebToolExecutor", "Web search succeeded: found ${snippets.size} results for '${org.fossistant.assistant.util.AppLogger.userText(query)}'")
-                ToolExecutionResult("search_web", true, "Found ${snippets.size} results for '$query'", combined)
-            }
-        } catch (e: Exception) {
-            org.fossistant.assistant.util.AppLogger.e("DeviceAndWebToolExecutor", "Web search failed for '${org.fossistant.assistant.util.AppLogger.userText(query)}'", e)
-            ToolExecutionResult("search_web", false, "Web search error: ${e.message}")
+        val hits = webHits(query)
+        val result = if (hits.isEmpty()) {
+            ToolExecutionResult(
+                "search_web", false, "No web results for '$query'",
+                rawPayload = "The web search for \"$query\" returned nothing. Tell the user the search didn't work. " +
+                    "If you answer from your own knowledge anyway, say it may be outdated or wrong."
+            )
+        } else {
+            ToolExecutionResult("search_web", true, "Found ${hits.size} results for '$query'", webResultsForGemma(query, hits))
         }
         val found = photos?.await().orEmpty()
         if (!result.success || found.isEmpty()) return@withContext result
@@ -1073,6 +1026,104 @@ class DeviceAndWebToolExecutor(
             rawPayload = "${found.size} photos for this search are shown to the user with your answer.\n${result.rawPayload.orEmpty()}",
             visual = ToolVisual(VisualKind.PHOTOS, title = query.trim().take(80), photos = found)
         )
+    }
+
+    /**
+     * Results for [query] from the first source that gives any: Brave Search, then DuckDuckGo, then Wikipedia.
+     * Used by the search_web tool and by Deep Research. A Brave result's [WebHit.url] is Brave's redirect link;
+     * [resolveResultUrl] turns it into the page's own address.
+     */
+    internal suspend fun webHits(query: String): List<WebHit> = withContext(ioDispatcher) {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val sources = listOf<Pair<String, () -> List<WebHit>>>(
+            "Brave" to { braveHits(encoded) },
+            "DuckDuckGo" to { duckDuckGoHits(encoded) },
+            "Wikipedia" to { wikipediaHits(encoded) }
+        )
+        for ((source, fetch) in sources) {
+            val hits = try {
+                fetch()
+            } catch (e: Exception) {
+                org.fossistant.assistant.util.AppLogger.w("DeviceAndWebToolExecutor", "$source search failed: ${e.message}")
+                emptyList()
+            }
+            if (hits.isNotEmpty()) {
+                org.fossistant.assistant.util.AppLogger.i("DeviceAndWebToolExecutor", "Web search: ${hits.size} results from $source")
+                return@withContext hits
+            }
+            org.fossistant.assistant.util.AppLogger.w("DeviceAndWebToolExecutor", "Web search: no results from $source")
+        }
+        emptyList()
+    }
+
+    /**
+     * The address of the page behind a search result: a Brave redirect link is followed to the page it names (one
+     * small request); any other link is already the page. Null when Brave's redirect page names no page.
+     */
+    internal suspend fun resolveResultUrl(url: String): String? = withContext(ioDispatcher) {
+        if (!isBraveRedirect(url)) return@withContext url
+        runCatching {
+            val request = Request.Builder().url(url).header("User-Agent", BROWSER_USER_AGENT).build()
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                parseBraveRedirect(org.fossistant.assistant.util.SharedHttp.readCappedText(response.body, maxBytes = 256 * 1024))
+            }
+        }.onFailure {
+            org.fossistant.assistant.util.AppLogger.w("DeviceAndWebToolExecutor", "Couldn't follow a Brave result link: ${it.message}")
+        }.getOrNull()
+    }
+
+    /** Brave Search's results page: its web results, without the answer boxes and videos around them. */
+    private fun braveHits(encodedQuery: String): List<WebHit> {
+        val request = Request.Builder()
+            .url("$BRAVE_SEARCH/search?q=$encodedQuery")
+            .header("User-Agent", BROWSER_USER_AGENT)
+            .build()
+        return httpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return@use emptyList()
+            parseBraveResults(org.fossistant.assistant.util.SharedHttp.readCappedText(response.body, maxBytes = 1024 * 1024))
+        }
+    }
+
+    /** DuckDuckGo's HTML results page, without its ads. */
+    private fun duckDuckGoHits(encodedQuery: String): List<WebHit> {
+        val request = Request.Builder()
+            .url("https://html.duckduckgo.com/html/?q=$encodedQuery")
+            .header("User-Agent", BROWSER_USER_AGENT)
+            .build()
+        return httpClient.newCall(request).execute().use { response ->
+            parseDuckDuckGoResults(org.fossistant.assistant.util.SharedHttp.readCappedText(response.body, maxBytes = 512 * 1024))
+        }
+    }
+
+    /** English Wikipedia's search, with the first sentences of each article found. */
+    private fun wikipediaHits(encodedQuery: String): List<WebHit> {
+        val request = Request.Builder()
+            .url(
+                "https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2&generator=search" +
+                    "&gsrsearch=$encodedQuery&gsrlimit=3&prop=extracts%7Cinfo&inprop=url" +
+                    "&exintro=1&explaintext=1&exsentences=3&exlimit=3&redirects=1"
+            )
+            // Wikimedia asks API clients to name themselves.
+            .header("User-Agent", "Fossistant/${org.fossistant.assistant.BuildConfig.VERSION_NAME} (Android on-device assistant)")
+            .build()
+        return httpClient.newCall(request).execute().use { response ->
+            val pages = JSONObject(org.fossistant.assistant.util.SharedHttp.readCappedText(response.body, maxBytes = 256 * 1024))
+                .optJSONObject("query")?.optJSONArray("pages") ?: return@use emptyList()
+            (0 until pages.length())
+                .mapNotNull { pages.optJSONObject(it) }
+                .sortedBy { it.optInt("index", Int.MAX_VALUE) }
+                .map { page ->
+                    WebHit(
+                        title = page.optString("title"),
+                        site = "en.wikipedia.org",
+                        text = page.optString("extract").replace(Regex("\\s+"), " ").trim(),
+                        url = page.optString("fullurl")
+                    )
+                }
+                // Disambiguation pages ("X may refer to:") say nothing about the question.
+                .filter { it.text.isNotBlank() && !it.text.endsWith("may refer to:") }
+        }
     }
 
     /** Exact arithmetic for the model ([Calculator]); the tool chip shows "expression = result". */
@@ -1249,9 +1300,108 @@ class DeviceAndWebToolExecutor(
         }
     }
 
+    /**
+     * One web search result: page title, site and the snippet (or article start) about the query, and the link to
+     * the page ([url], empty when the result has none; for Brave, its redirect link, see [resolveResultUrl]).
+     */
+    internal data class WebHit(val title: String, val site: String, val text: String, val url: String = "")
+
     companion object {
         private val locationExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
             Thread(r, "Fossistant-Location").apply { isDaemon = true }
+        }
+
+        /** Results passed to Gemma; together they stay within the tool set's result limit. */
+        private const val MAX_WEB_HITS = 4
+        /** Search pages are fetched as a phone browser would; their bot checks turn away unknown clients. */
+        private const val BROWSER_USER_AGENT = "Mozilla/5.0 (Android 15; Mobile; rv:130.0) Gecko/130.0 Firefox/130.0"
+        private const val BRAVE_SEARCH = "https://search.brave.com"
+        private const val MAX_HIT_CHARS = 300
+
+        /**
+         * Search results as Gemma reads them, under a note to answer from them. Questions often arrive misheard by
+         * speech recognition ("Voyagewere"), so names are to be spelled as the results spell them.
+         */
+        internal fun webResultsForGemma(query: String, hits: List<WebHit>): String = buildString {
+            append("Web results for \"").append(query.trim()).append("\". Answer from them only, in the language of the user's question. ")
+            append("Copy names, dates and numbers exactly, and spell names as the results do.")
+            hits.take(MAX_WEB_HITS).forEachIndexed { i, hit ->
+                // Just the host, whether the page gives a URL or a breadcrumb ("https://genius.com › Desireless…").
+                val site = hit.site.removePrefix("https://").removePrefix("http://").removePrefix("www.")
+                    .takeWhile { it != '/' && it != '›' && !it.isWhitespace() }
+                val head = listOfNotNull(hit.title.takeIf { it.isNotBlank() }, site.takeIf { it.isNotBlank() }?.let { "($it)" })
+                    .joinToString(" ")
+                val line = if (hit.text.isBlank()) head else "$head: ${hit.text}"
+                append('\n').append(i + 1).append(". ").append(clipAtWord(line, MAX_HIT_CHARS))
+            }
+        }
+
+        /** Brave Search's web results (not its answer boxes or videos) from its results page. */
+        internal fun parseBraveResults(html: String): List<WebHit> =
+            Jsoup.parse(html).select("div.snippet[data-type=web]")
+                .map { result ->
+                    WebHit(
+                        title = result.selectFirst(".title")?.text()?.trim().orEmpty(),
+                        site = result.selectFirst(".snippet-url")?.text()?.trim().orEmpty(),
+                        text = result.select(".generic-snippet .content, .snippet-description").text().trim(),
+                        // The result's main link comes first; Brave makes it a redirect through its own site.
+                        url = result.selectFirst("a[href]")?.attr("href").orEmpty().let { href ->
+                            when {
+                                href.startsWith("/") -> "$BRAVE_SEARCH$href"
+                                href.startsWith("https://") || href.startsWith("http://") -> href
+                                else -> ""
+                            }
+                        }
+                    )
+                }
+                .filter { it.title.isNotBlank() && it.text.isNotBlank() }
+                .take(MAX_WEB_HITS)
+
+        /** Whether [url] is one of Brave Search's redirect links rather than the page itself. */
+        internal fun isBraveRedirect(url: String): Boolean = url.startsWith("$BRAVE_SEARCH/go/")
+
+        /** The page a Brave redirect page sends you to ("The link you followed is sending you to …"). */
+        internal fun parseBraveRedirect(html: String): String? {
+            val doc = Jsoup.parse(html)
+            val href = doc.selectFirst("a.destination[href]")?.attr("href")
+                ?: doc.select("a[href]").map { it.attr("href") }
+                    .firstOrNull { (it.startsWith("https://") || it.startsWith("http://")) && "brave.com" !in it.substringAfter("//").substringBefore('/') }
+            return href?.trim()?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+        }
+
+        /** DuckDuckGo's results, without its ads; a bot-check page gives none. */
+        internal fun parseDuckDuckGoResults(html: String): List<WebHit> =
+            Jsoup.parse(html).select(".result, .web-result")
+                .filterNot { it.hasClass("result--ad") }
+                .map { element ->
+                    val link = element.selectFirst(".result__a")
+                    WebHit(
+                        // The link inside the title, once (selecting both gave every title twice).
+                        title = (link ?: element.selectFirst(".result__title"))?.text()?.trim().orEmpty(),
+                        site = element.selectFirst(".result__url")?.text()?.trim().orEmpty(),
+                        text = element.selectFirst(".result__snippet")?.text()?.trim().orEmpty(),
+                        // Links to DuckDuckGo itself are its ad redirects.
+                        url = link?.attr("href")?.let(::resolveDuckDuckGoUrl)?.takeUnless { "duckduckgo.com" in it }.orEmpty()
+                    )
+                }
+                .filter { it.title.isNotBlank() || it.text.isNotBlank() }
+                .take(MAX_WEB_HITS)
+
+        /** The page behind a DuckDuckGo result link (it wraps them in a redirect: `//duckduckgo.com/l/?uddg=…`). */
+        internal fun resolveDuckDuckGoUrl(href: String): String? {
+            val full = if (href.startsWith("//")) "https:$href" else href
+            if ("uddg=" in full) {
+                val encoded = full.substringAfter("uddg=").substringBefore('&')
+                return runCatching { java.net.URLDecoder.decode(encoded, "UTF-8") }.getOrNull()
+            }
+            return full.takeIf { it.startsWith("http") }
+        }
+
+        /** [text] cut to [max] characters at a word boundary, so a year or a name is never cut in half. */
+        internal fun clipAtWord(text: String, max: Int): String {
+            if (text.length <= max) return text
+            val cut = text.lastIndexOf(' ', max - 1).takeIf { it > max / 2 } ?: (max - 1)
+            return text.substring(0, cut).trimEnd(',', ';', ':', ' ') + "…"
         }
     }
 }

@@ -12,6 +12,8 @@
     </base-config>
     <domain-config cleartextTrafficPermitted="false">
         <domain includeSubdomains="true">duckduckgo.com</domain>
+        <domain includeSubdomains="true">brave.com</domain>
+        <domain includeSubdomains="true">github.com</domain>
         <domain includeSubdomains="true">open-meteo.com</domain>
         <domain includeSubdomains="true">wikipedia.org</domain>
         <domain includeSubdomains="true">wikimedia.org</domain>

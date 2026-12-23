@@ -238,7 +238,8 @@ class AssistantSafetyAndFeaturesTest {
     @Test
     fun `model registry knows runtimes and delivery`() {
         val models = org.fossistant.assistant.model.PrimaryLlmModel.entries
-        assertEquals(1, models.size)
+        assertEquals(2, models.size)
+        assertEquals("each model needs its own file", 2, models.map { it.filename }.toSet().size)
         val gemma = org.fossistant.assistant.model.PrimaryLlmModel.GEMMA_4_E2B
         assertEquals(org.fossistant.assistant.model.LlmRuntimeEngine.LITERT_LM, gemma.runtimeEngine)
         assertEquals(org.fossistant.assistant.model.ModelDelivery.BUNDLED, gemma.delivery)
@@ -246,6 +247,13 @@ class AssistantSafetyAndFeaturesTest {
             org.fossistant.assistant.model.PrimaryLlmModel.GEMMA_4_E2B,
             org.fossistant.assistant.model.PrimaryLlmModel.fromName("unknown")
         )
+        // Files on `main` get replaced, and then every new install fails the size and checksum check.
+        models.forEach {
+            assertTrue("${it.displayName} must download from a fixed revision", Regex("/resolve/[0-9a-f]{40}/").containsMatchIn(it.downloadUrl))
+            assertTrue(it.downloadUrl.endsWith("/" + it.filename))
+            assertEquals(64, it.downloadSha256.length)
+            assertTrue(it.downloadSizeBytes > it.minBytes)
+        }
     }
 
     @Test

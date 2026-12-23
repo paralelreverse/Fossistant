@@ -53,22 +53,20 @@ android {
         applicationId = "org.fossistant.assistant"
         minSdk = 29 // Android 10+ for modern VoiceInteractionService, MediaCodec, & 64-bit mmap
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        // Where APKs without bundled models (slim) download Gemma 4 E2B (MTP build). Override with
-        // -PgemmaModelUrl=https://your.mirror/gemma-4-E2B-it.litertlm; the download is still checked against
-        // the pinned size and SHA-256 in PrimaryLlmModel, so only the MTP build is accepted.
+        // Where the app downloads its language models: Gemma 4 E2B (slim only; full bundles it) and LFM3-VL.
+        // Always a fixed revision, because files on `main` get replaced. Override with -PgemmaModelUrl=... or
+        // -Plfm3ModelUrl=...; downloads are still checked against the size and SHA-256 in PrimaryLlmModel.
         val gemmaUrl = (project.findProperty("gemmaModelUrl") as String?)
-            ?: "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm"
+            ?: "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/ee5aff3ceb300961612fa38b314dd4ff8dfabea0/gemma-4-E2B-it.litertlm"
         buildConfigField("String", "GEMMA_MODEL_URL", "\"$gemmaUrl\"")
-
-        // Where voluntary crash reports are emailed (the user's email app opens; nothing is sent silently).
-        // Set with -PcrashReportEmail=... or crashReportEmail=... in gradle.properties; empty = share sheet.
-        val crashEmail = (project.findProperty("crashReportEmail") as String?).orEmpty()
-        buildConfigField("String", "CRASH_REPORT_EMAIL", "\"$crashEmail\"")
+        val lfm3Url = (project.findProperty("lfm3ModelUrl") as String?)
+            ?: "https://huggingface.co/Kavic/LFM3-VL-2B-litertlm/resolve/ad838a8cd776d597dfb07ffb4b94d2658447b0f8/LFM3-VL-2B_int4_32k.litertlm"
+        buildConfigField("String", "LFM3_MODEL_URL", "\"$lfm3Url\"")
 
         ndk {
             // Package arm64-v8a only so x86_64 devices don't select an incomplete ABI missing whisper/sd libs
@@ -143,6 +141,11 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
+
+    lint {
+        // Lifecycle 2.10's LiveData check crashes this Android Gradle Plugin's lint. The app has no LiveData.
+        disable += "NullSafeMutableLiveData"
+    }
 }
 
 // The bundled models push the model APKs past 2 GB, which overflows AGP's incremental (in-place) APK update
@@ -162,9 +165,15 @@ listOf("Full").forEach { flavor ->
     }
 }
 
+// LiteRT-LM 0.21.0's classes need Java 25 to run, so the unit tests use it; the build itself stays on 21. Android
+// Studio ships one (its jbr folder): point org.gradle.java.installations.paths at it if Gradle doesn't find any.
+tasks.withType<Test>().configureEach {
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(25)) })
+}
+
 dependencies {
-    // Google LiteRT-LM 0.19.1 (Google Gemma 4 E2B on-device runtime)
-    implementation("com.google.ai.edge.litertlm:litertlm-android:0.19.1")
+    // Google LiteRT-LM 0.21.0 (on-device runtime for Gemma 4 E2B and LFM3-VL)
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.21.0")
 
     // Core Android & Coroutines
     implementation("androidx.core:core-ktx:1.15.0")
