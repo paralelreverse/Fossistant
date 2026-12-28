@@ -58,7 +58,14 @@ class FossistantApp : Application() {
         private set
 
     /** On-device image generation (Stable Diffusion 1.5 / LCM); its models download on first use. */
-    private val imageGenLazy = lazy { org.fossistant.assistant.engine.ImageGenEngine(this) }
+    private val imageGenLazy = lazy {
+        org.fossistant.assistant.engine.ImageGenEngine(this, onFreed = {
+            if (gemmaPausedForPicture) {
+                gemmaPausedForPicture = false
+                if (Companion.autoUnloadDelaySec == 0) prepareForUse()
+            }
+        })
+    }
     val imageGenEngine by imageGenLazy
 
     /** Downloads Gemma (MTP build) and Whisper into private storage when this APK doesn't carry them (slim). */
@@ -68,6 +75,50 @@ class FossistantApp : Application() {
 
     @Volatile
     private var initialWarmupFinished: Boolean = false
+
+    /** Set by receivers that may have started the process (reminder, reboot): they don't need the models. */
+    @Volatile
+    var startedInBackground: Boolean = false
+
+    private val warmUpRequested = kotlinx.coroutines.CompletableDeferred<Unit>()
+
+    /** Loads the models now if that was put off because the process started in the background. */
+    fun requestWarmUp() {
+        warmUpRequested.complete(Unit)
+    }
+
+    /** Gemma made room for the image model and comes back when that one is freed (see [ImageGenEngine.onFreed]). */
+    @Volatile
+    var gemmaPausedForPicture: Boolean = false
+
+    /**
+     * Someone is about to ask something (the app or the assistant popup opened): loads Gemma now if it isn't in
+     * memory, instead of when the question arrives.
+     */
+    fun prepareForUse() {
+        requestWarmUp()
+        if (!::gemmaEngine.isInitialized) return
+        if (gemmaPausedForPicture) {
+            imageGenEngine.release() // both don't fit in memory; Gemma follows once the picture is done
+            return
+        }
+        gemmaEngine.cancelDeferredMemoryRelease()
+        if (initialWarmupFinished &&
+            !gemmaEngine.isNativeModelLoaded &&
+            !gemmaEngine.isGeneratingActive &&
+            !gemmaEngine.isLoadingMemory.value
+        ) {
+            appScope.launch(Dispatchers.IO) { gemmaEngine.ensureInitialized() }
+        }
+    }
+
+    /** Returns when the models should load: at once when the app is opened, later when a receiver started it. */
+    private suspend fun awaitWarmUp() {
+        val opened = kotlinx.coroutines.withTimeoutOrNull(BACKGROUND_START_CHECK_MS) { warmUpRequested.await() }
+        if (opened != null || !startedInBackground) return
+        org.fossistant.assistant.util.AppLogger.i("FossistantApp", "Started in the background: models load when the app is opened")
+        warmUpRequested.await()
+    }
 
     /** Re-reads the app action list a few seconds after an app is installed, updated or removed. */
     private fun watchInstalledApps() {
@@ -142,15 +193,6 @@ class FossistantApp : Application() {
             aiName = customAiName
             customPersonalityInstructions = this@FossistantApp.let { Companion.customPersonalityInstructions }
         }
-        // First launch of an APK without Gemma: start on a model that's actually there.
-        if (getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString("primary_model_choice", null) == null &&
-            !gemmaEngine.isModelAvailable(primaryModelChoice)
-        ) {
-            PrimaryLlmModel.entries.firstOrNull { gemmaEngine.isModelAvailable(it) }?.let { available ->
-                primaryModelChoice = available
-                gemmaEngine.activeModel = available
-            }
-        }
         features = org.fossistant.assistant.features.Features(
             applicationContext,
             gemmaEngine,
@@ -158,6 +200,7 @@ class FossistantApp : Application() {
             eagerLoad = false
         )
         org.fossistant.assistant.features.TaskScheduler.ensureChannels(this)
+        org.fossistant.assistant.features.Reminders.ensureChannel(this)
 
         // Wire Full Duplex & Real-Time Barge-In pipeline:
         // 1. Forward raw TTS 16-bit PCM to Software Acoustic Echo Canceler (AEC)
@@ -196,22 +239,12 @@ class FossistantApp : Application() {
         // Cancel deferred background model unload (and re-warm if previously trimmed) when any UI resumes.
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityResumed(activity: android.app.Activity) {
-                // A new release on GitHub: one notification per version; it downloads the APK when tapped.
+                // A new release on GitHub: one notification per version; tapping it updates the app.
                 org.fossistant.assistant.util.UpdateChecker.checkIfDue(this@FossistantApp, appScope)
-                if (::gemmaEngine.isInitialized) {
-                    gemmaEngine.cancelDeferredMemoryRelease()
-                    if (initialWarmupFinished &&
-                        !gemmaEngine.isNativeModelLoaded &&
-                        !gemmaEngine.isGeneratingActive &&
-                        !gemmaEngine.isLoadingMemory.value
-                    ) {
-                        appScope.launch(Dispatchers.IO) {
-                            gemmaEngine.ensureInitialized()
-                        }
-                    }
-                }
+                // While a picture is drawn, Gemma stays out of memory on purpose.
+                if (!gemmaPausedForPicture) prepareForUse()
             }
-            override fun onActivityCreated(a: android.app.Activity, b: android.os.Bundle?) {}
+            override fun onActivityCreated(a: android.app.Activity, b: android.os.Bundle?) = requestWarmUp()
             override fun onActivityStarted(a: android.app.Activity) {}
             override fun onActivityPaused(a: android.app.Activity) {}
             override fun onActivityStopped(a: android.app.Activity) {}
@@ -226,16 +259,19 @@ class FossistantApp : Application() {
             chatHistoryStore.loadIfNeeded()
             features.loadAllStoresAndMigrate()
             org.fossistant.assistant.features.TaskScheduler.scheduleAll(this@FossistantApp)
+            org.fossistant.assistant.features.Reminders.scheduleAll(this@FossistantApp)
         }
 
         // Index installed app shortcuts independently so PackageManager queries never delay startup.
         appScope.launch(Dispatchers.IO) {
             toolExecutor.appActions?.actions()
         }
+        appScope.launch(Dispatchers.IO) { modelDownloads.deleteRemovedModels() }
 
         // Pre-warm Gemma and Whisper in parallel instead of blocking Gemma behind Whisper loading.
         appScope.launch(Dispatchers.IO) {
             runCatching { storesLoaded.await() }
+            awaitWarmUp()
             gemmaEngine.ensureInitialized()
             initialWarmupFinished = true
             if (BuildConfig.BUNDLES_MODELS) {
@@ -246,8 +282,9 @@ class FossistantApp : Application() {
             }
         }
         appScope.launch(Dispatchers.IO) {
+            awaitWarmUp()
             if (!Companion.voiceGoesToModel) {
-                sttEngine.switchModel(whisperModelChoice)
+                sttEngine.switchModel(whisperModelChoice, quietIfMissing = true)
             }
             if (BuildConfig.BUNDLES_MODELS) {
                 WhisperModelChoice.entries.forEach { sttEngine.resolveOrExtractModelFile(it) }
@@ -322,18 +359,13 @@ class FossistantApp : Application() {
     }
 
     /**
-     * Makes [model] the language model: saves the choice, loads it, and gives Whisper back its job when the new
-     * model can't take recordings. Returns false when it couldn't be loaded. When the engine kept the old model
-     * because a reply was still running, the choice goes back to that one too.
+     * Loads [model] as the language model, for example after its download, and gives Whisper back its job when
+     * the model doesn't take recordings. Returns false when it couldn't be loaded.
      */
     suspend fun switchPrimaryModel(model: PrimaryLlmModel): Boolean {
         primaryModelChoice = model
         savePreferences(this)
         val loaded = gemmaEngine.switchModel(model)
-        if (!loaded && gemmaEngine.activeModel != model) {
-            primaryModelChoice = gemmaEngine.activeModel
-            savePreferences(this)
-        }
         sttEngine.audioToGemma = voiceGoesToModel
         if (voiceGoesToModel) sttEngine.releaseWhisper() else sttEngine.switchModel(whisperModelChoice)
         return loaded
@@ -364,6 +396,8 @@ class FossistantApp : Application() {
 
     companion object {
         private const val PREFS_NAME = "fossistant_prefs"
+        /** How long a start waits to see whether it is the user opening the app or just a receiver. */
+        private const val BACKGROUND_START_CHECK_MS = 3_000L
 
         private val _settingsRevision = MutableStateFlow(0L)
         val settingsRevision: StateFlow<Long> = _settingsRevision.asStateFlow()
@@ -487,7 +521,7 @@ class FossistantApp : Application() {
 
         /** Seconds before releasing model memory in background (0 = keep loaded unless critical). */
         @Volatile
-        var autoUnloadDelaySec: Int = 120
+        var autoUnloadDelaySec: Int = 0
 
         @Volatile
         var useMtp: Boolean = true
@@ -510,6 +544,10 @@ class FossistantApp : Application() {
         /** Only download models over Wi-Fi / unmetered networks. */
         @Volatile
         var downloadOverWifiOnly: Boolean = true
+
+        /** Ask GitHub once a day whether there is a newer version of the app. */
+        @Volatile
+        var updateChecksEnabled: Boolean = true
 
         /** Language picked in the setup: Whisper listens in it and the voice speaks it (code, or "auto"). */
         @Volatile
@@ -558,13 +596,20 @@ class FossistantApp : Application() {
             limitCompute = prefs.getBoolean("limit_compute", false)
             generationTemperature = prefs.getFloat("generation_temperature", 0.7f).coerceIn(0.1f, 1.4f)
             maxContextTokensCap = prefs.getInt("max_context_tokens_cap", 0)
-            autoUnloadDelaySec = prefs.getInt("auto_unload_delay_sec", 120).coerceIn(0, 600)
+            // Gemma stays loaded in the background, so the assistant shortcut answers at once. Installs that saved the
+            // old default of 2 minutes move over once; a delay picked after that sticks.
+            autoUnloadDelaySec = if (prefs.getBoolean("stays_loaded_by_default", false)) {
+                prefs.getInt("auto_unload_delay_sec", 0).coerceIn(0, 600)
+            } else {
+                0
+            }
             useMtp = prefs.getBoolean("use_mtp", true)
             strictToolCalls = prefs.getBoolean("strict_tool_calls", true)
             gemmaVoiceInput = prefs.getBoolean("gemma_voice_input", false)
             // Installs from before the setup existed already have a saved model choice: skip the setup for them.
             isOnboardingCompleted = prefs.getBoolean("is_onboarding_completed", prefs.contains("primary_model_choice"))
             downloadOverWifiOnly = prefs.getBoolean("download_wifi_only", true)
+            updateChecksEnabled = prefs.getBoolean("update_checks_enabled", true)
             preferredLanguageCode = prefs.getString("preferred_language", null)
                 ?: org.fossistant.assistant.model.SupportedLanguage.AUTO_CODE
             homeAssistantUrl = prefs.getString("home_assistant_url", "") ?: ""
@@ -611,11 +656,13 @@ class FossistantApp : Application() {
                 .putFloat("generation_temperature", generationTemperature)
                 .putInt("max_context_tokens_cap", maxContextTokensCap)
                 .putInt("auto_unload_delay_sec", autoUnloadDelaySec)
+                .putBoolean("stays_loaded_by_default", true)
                 .putBoolean("use_mtp", useMtp)
                 .putBoolean("strict_tool_calls", strictToolCalls)
                 .putBoolean("gemma_voice_input", gemmaVoiceInput)
                 .putBoolean("is_onboarding_completed", isOnboardingCompleted)
                 .putBoolean("download_wifi_only", downloadOverWifiOnly)
+                .putBoolean("update_checks_enabled", updateChecksEnabled)
                 .putString("preferred_language", preferredLanguageCode)
                 .apply()
             instance?.syncRuntimeSettings()

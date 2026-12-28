@@ -141,7 +141,12 @@ class RecordingService : Service() {
                 recorder.startRecording()
                 while (job?.isActive == true) {
                     val read = recorder.read(buffer, 0, buffer.size)
-                    if (read <= 0) continue
+                    if (read < 0) {
+                        // The microphone is gone (another app took it, audio server restart): keep what was recorded.
+                        org.fossistant.assistant.util.AppLogger.w("RecordingService", "Recording ended early: AudioRecord.read returned $read")
+                        break
+                    }
+                    if (read == 0) continue
                     bytes.clear()
                     var sum = 0.0
                     for (i in 0 until read) {
@@ -156,10 +161,13 @@ class RecordingService : Service() {
                         level = (sqrt(sum / read) / 6000.0).toFloat().coerceIn(0f, 1f)
                     )
                 }
+            } catch (e: java.io.IOException) {
+                // Storage full: end the recording and keep the part that's saved.
+                org.fossistant.assistant.util.AppLogger.w("RecordingService", "Recording ended early: ${e.message}")
             } finally {
                 runCatching { recorder.stop() }
                 runCatching { recorder.release() }
-                writeWavHeader(out, dataBytes)
+                runCatching { writeWavHeader(out, dataBytes) }
             }
         }
         val durationMs = dataBytes / 2 * 1000 / SAMPLE_RATE
@@ -258,9 +266,14 @@ internal object RecordingProcessor {
         val app = FossistantApp.instance ?: return
         val store = app.features.recordings
         var recording = store.get(recordingId) ?: return
+        // False once the recording has been deleted; saving a copy of it would bring it back.
+        fun save(change: (Recording) -> Recording): Boolean {
+            recording = store.update(recordingId, change) ?: return false
+            return true
+        }
         val file = File(recording.audioPath)
         if (!file.exists()) {
-            store.upsert(recording.copy(status = "The audio file is missing."))
+            save { it.copy(status = "The audio file is missing.") }
             return
         }
         if (recording.transcript.isBlank()) {
@@ -270,7 +283,7 @@ internal object RecordingProcessor {
             val transcript = StringBuilder()
             RandomAccessFile(file, "r").use { input ->
                 for (index in 0 until chunks) {
-                    store.upsert(recording.copy(status = "Transcribing ${index + 1}/$chunks…"))
+                    if (!save { it.copy(status = "Transcribing ${index + 1}/$chunks…") }) return
                     val start = index.toLong() * chunkSamples
                     val count = minOf(chunkSamples, totalSamples - start.toInt())
                     val raw = ByteArray(count * 2)
@@ -282,30 +295,30 @@ internal object RecordingProcessor {
                     if (text.isNotBlank()) transcript.append(text.trim()).append(' ')
                 }
             }
-            recording = recording.copy(transcript = transcript.toString().trim().ifBlank { "(No speech recognized.)" })
-            store.upsert(recording.copy(status = "Summarizing…"))
+            val heard = transcript.toString().trim().ifBlank { "(No speech recognized.)" }
+            if (!save { it.copy(transcript = heard, status = "Summarizing…") }) return
         }
-        val summary = summarize(recording.transcript) { status -> store.upsert(recording.copy(status = status)) }
+        val summary = summarize(recording.transcript) { status -> save { it.copy(status = status) } }
         val title = summary?.lineSequence()?.firstOrNull { it.startsWith("Title:", ignoreCase = true) }
             ?.substringAfter(':')?.trim()?.takeIf { it.isNotBlank() }
-        store.upsert(
-            recording.copy(
-                title = title ?: recording.title,
-                summary = summary?.lines()?.filterNot { it.startsWith("Title:", ignoreCase = true) }?.joinToString("\n")?.trim().orEmpty(),
+        save {
+            it.copy(
+                title = title ?: it.title,
+                summary = summary?.lines()?.filterNot { line -> line.startsWith("Title:", ignoreCase = true) }?.joinToString("\n")?.trim().orEmpty(),
                 status = if (summary == null) "Transcribed. The summary couldn't be made: ${app.gemmaEngine.lastEngineError ?: "model unavailable"}." else ""
             )
-        )
+        }
     }
 
     /** Long transcripts are summarized in parts first, so each request fits the model's context. */
-    private suspend fun summarize(transcript: String, onStatus: (String) -> Unit): String? {
+    private suspend fun summarize(transcript: String, onStatus: (String) -> Boolean): String? {
         val engine = FossistantApp.instance?.gemmaEngine ?: return null
         if (transcript.length <= SUMMARY_INPUT_CHARS) {
             return engine.completeOnce(SUMMARY_INSTRUCTIONS, transcript, maxTokens = 900)
         }
         val parts = transcript.chunked(SUMMARY_INPUT_CHARS - 500)
         val partials = parts.mapIndexedNotNull { i, part ->
-            onStatus("Summarizing part ${i + 1}/${parts.size}…")
+            if (!onStatus("Summarizing part ${i + 1}/${parts.size}…")) return null
             engine.completeOnce(PARTIAL_INSTRUCTIONS, part, maxTokens = 400)
         }
         if (partials.isEmpty()) return null

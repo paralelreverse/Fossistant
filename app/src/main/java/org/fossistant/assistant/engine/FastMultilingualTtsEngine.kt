@@ -202,6 +202,10 @@ class FastMultilingualTtsEngine(private val context: Context?) {
         private const val REFERENCE_SAMPLE_RATE = 16000
         private const val FRAME_MS = 20
         private const val CAPTION_TICK_MS = 50L
+        /** Android's engines refuse more than 4000 characters at once. */
+        private const val MAX_CLAUSE_CHARS = 3500
+        /** Japanese and Chinese put no space after a sentence. */
+        private val CLAUSE_SPLIT_REGEX = Regex("(?<=[.!?])\\s+|(?<=[。！？])\\s*")
 
         private val INTERRUPTION_WORDS = setOf(
             "stop", "wait", "no", "nope", "cancel", "pause", "quiet", "enough", "hold", "shut", "halt",
@@ -561,6 +565,16 @@ class FastMultilingualTtsEngine(private val context: Context?) {
             if (item.generation != generation.get()) return
             val count = minOf(frameSamples, item.samples.size - offset)
             val written = runCatching { track.write(item.samples, offset, count, AudioTrack.WRITE_BLOCKING) }.getOrDefault(-1)
+            if (written < 0 && item.generation == generation.get()) {
+                // The speaker connection died (headphones unplugged, audio server restart): open a new one next time.
+                synchronized(audioTrackLock) {
+                    if (audioTrack === track) {
+                        audioTrack = null
+                        framesWrittenToTrack = 0L
+                    }
+                }
+                runCatching { track.release() }
+            }
             if (written <= 0 || item.generation != generation.get()) return
             synchronized(audioTrackLock) { framesWrittenToTrack += written }
             publishLevel(item.samples, offset, written)
@@ -755,6 +769,9 @@ class FastMultilingualTtsEngine(private val context: Context?) {
         applyVoiceProfile(profile)
     }
 
+    /** Back to the chosen voice and its language, after speaking another one (interpreter). */
+    fun restoreChosenVoice() = applyVoiceProfile(_activeProfile.value)
+
     private fun applyVoiceProfile(profile: FastTtsVoiceProfile, localeOverride: Locale? = null) {
         val engine = tts ?: return
         if (!isReady) return
@@ -842,9 +859,10 @@ class FastMultilingualTtsEngine(private val context: Context?) {
         val clean = stripMarkdownForSpeech(raw)
         if (clean.isBlank()) return emptyList()
         return clean
-            .split(Regex("(?<=[.!?。])\\s+"))
+            .split(CLAUSE_SPLIT_REGEX)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
+            .flatMap { it.chunked(MAX_CLAUSE_CHARS) }
     }
 
     /** Discards queued synthesis and cuts the speaker immediately. */

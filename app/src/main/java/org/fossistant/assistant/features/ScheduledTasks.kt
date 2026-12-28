@@ -96,12 +96,17 @@ object TaskScheduler {
                 alarms.cancel(pending)
                 continue
             }
-            val exactAllowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarms.canScheduleExactAlarms()
-            if (exactAllowed) {
-                alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, pending)
-            } else {
-                alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, pending)
-            }
+            setAlarm(context, next, pending)
+        }
+    }
+
+    /** Fires [pending] at [atMs], also while the phone sleeps; to the minute where Android allows exact alarms. */
+    internal fun setAlarm(context: Context, atMs: Long, pending: PendingIntent) {
+        val alarms = context.getSystemService(AlarmManager::class.java) ?: return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarms.canScheduleExactAlarms()) {
+            alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMs, pending)
+        } else {
+            alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMs, pending)
         }
     }
 
@@ -118,16 +123,33 @@ object TaskScheduler {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
-    /** Parses "7:30", "07:30", "7.30", "19" into hour and minute. */
+    private val CLOCK_REGEX = Regex("(\\d{1,2})(?:[:.h](\\d{2}))?\\s*(?:([ap])\\.?\\s?m\\b)?", RegexOption.IGNORE_CASE)
+    private val NOON_REGEX = Regex("\\bnoon\\b", RegexOption.IGNORE_CASE)
+    private val MIDNIGHT_REGEX = Regex("\\bmidnight\\b", RegexOption.IGNORE_CASE)
+
+    /** Parses "7:30", "07:30", "7.30", "19", "7 pm", "7:30 p.m.", "noon" into hour and minute. */
     internal fun parseTime(text: String): Pair<Int, Int>? {
-        val match = Regex("(\\d{1,2})(?:[:.h](\\d{2}))?\\s*(am|pm)?", RegexOption.IGNORE_CASE).find(text.trim()) ?: return null
+        if (NOON_REGEX.containsMatchIn(text)) return 12 to 0
+        if (MIDNIGHT_REGEX.containsMatchIn(text)) return 0 to 0
+        val match = CLOCK_REGEX.find(text.trim()) ?: return null
         var hour = match.groupValues[1].toInt()
         val minute = match.groupValues[2].ifEmpty { "0" }.toInt()
         when (match.groupValues[3].lowercase()) {
-            "pm" -> if (hour < 12) hour += 12
-            "am" -> if (hour == 12) hour = 0
+            "p" -> if (hour < 12) hour += 12
+            "a" -> if (hour == 12) hour = 0
         }
         return if (hour in 0..23 && minute in 0..59) hour to minute else null
+    }
+
+    /** [current] after a run that started as [started] ended with [result] at [nowMs]. */
+    internal fun withRunResult(current: ScheduledTask, started: ScheduledTask, result: String, nowMs: Long): ScheduledTask {
+        val movedMeanwhile = current.hour != started.hour || current.minute != started.minute || current.repeat != started.repeat
+        val finished = current.repeat == TaskRepeat.ONCE && !movedMeanwhile
+        return current.copy(
+            lastRunMs = if (current.repeat == TaskRepeat.ONCE && movedMeanwhile) current.lastRunMs else nowMs,
+            lastResult = result.take(4000),
+            enabled = current.enabled && !finished
+        )
     }
 
     fun ensureChannels(context: Context) {
@@ -152,19 +174,25 @@ class TaskAlarmReceiver : BroadcastReceiver() {
     }
 }
 
-/** Re-arms scheduled tasks after a reboot or an app update (alarms don't survive either). */
+/**
+ * Re-arms scheduled tasks and reminders after a reboot or an app update (alarms don't survive either), and after the clock or
+ * the time zone changed (an alarm is set for a moment, so "7:00" would ring at the old zone's 7:00).
+ */
 class TaskBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val action = intent.action
-        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        if (intent.action !in REARM_ACTIONS) return
         val appContext = context.applicationContext
         val pendingResult = goAsync()
-        val scope = FossistantApp.instance?.appScope
-        if (scope != null) {
-            scope.launch(Dispatchers.IO) {
+        val app = FossistantApp.instance
+        if (app != null) {
+            app.startedInBackground = true
+            app.appScope.launch(Dispatchers.IO) {
                 try {
-                    FossistantApp.instance?.features?.tasks?.loadIfNeeded()
+                    app.features.tasks.loadIfNeeded()
                     TaskScheduler.scheduleAll(appContext)
+                    app.features.reminders.loadIfNeeded()
+                    Reminders.scheduleAll(appContext)
+                    if (intent.action in RESTART_ACTIONS) Reminders.showUnfinished(appContext)
                 } finally {
                     pendingResult.finish()
                 }
@@ -173,6 +201,12 @@ class TaskBootReceiver : BroadcastReceiver() {
             runCatching { TaskScheduler.scheduleAll(appContext) }
             pendingResult.finish()
         }
+    }
+
+    private companion object {
+        /** These also clear every notification. */
+        val RESTART_ACTIONS = setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED)
+        val REARM_ACTIONS = RESTART_ACTIONS + setOf(Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_TIME_CHANGED)
     }
 }
 
@@ -213,7 +247,14 @@ class TaskRunnerService : Service() {
             scope.launch {
                 while (true) {
                     val id = queue.removeFirstOrNull() ?: break
-                    runTask(id)
+                    try {
+                        runTask(id)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        // One broken task must not take the app, or the tasks queued behind it, down.
+                        org.fossistant.assistant.util.AppLogger.w("TaskRunner", "Scheduled task failed: ${t.message}", t)
+                    }
                 }
                 running = false
                 TaskScheduler.scheduleAll(this@TaskRunnerService)
@@ -242,7 +283,7 @@ class TaskRunnerService : Service() {
         val wakeLock = runCatching {
             pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "Fossistant:TaskRunner")?.apply {
                 setReferenceCounted(false)
-                acquire(3 * 60_000L)
+                acquire(10 * 60_000L) // loading the model plus the 3 minutes an answer may take
             }
         }.getOrNull()
         val result = try {
@@ -268,13 +309,8 @@ class TaskRunnerService : Service() {
         } finally {
             if (wakeLock?.isHeld == true) runCatching { wakeLock.release() }
         }
-        store.upsert(
-            task.copy(
-                lastRunMs = System.currentTimeMillis(),
-                lastResult = result.take(4000),
-                enabled = task.enabled && task.repeat != TaskRepeat.ONCE
-            )
-        )
+        // The task may have been edited or deleted while it ran: keep the edit, and don't bring a deleted one back.
+        store.update(task.id) { TaskScheduler.withRunResult(it, task, result, System.currentTimeMillis()) } ?: return
         if (result.trim().trimEnd('.').equals(TaskScheduler.NOTHING_TO_REPORT, ignoreCase = true)) return
         val chatId = UUID.randomUUID().toString()
         app.chatHistoryStore.upsert(

@@ -257,7 +257,7 @@ private fun MainPage(
             NavRow(
                 icon = Icons.Default.Apps,
                 title = "More tools",
-                subtitle = "Interpreter, recorder, scheduled tasks, connectors",
+                subtitle = "Interpreter, recorder, reminders, scheduled tasks",
                 moodTheme = moodTheme
             ) { onDismiss(); actions.onOpenTools(null) }
         }

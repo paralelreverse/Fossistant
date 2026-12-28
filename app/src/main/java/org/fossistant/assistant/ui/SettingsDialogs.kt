@@ -899,8 +899,8 @@ internal fun IntegrationsDialog(
 }
 
 /**
- * Settings > AI Model: pick the language model. One card per model with what it can do and where it is; a model
- * that isn't on the phone downloads first and is switched to when it's ready.
+ * Settings > AI Model: what the language model can do and whether it's on this phone. A missing one is downloaded
+ * or imported here, and loads by itself when it's ready.
  */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
@@ -911,7 +911,7 @@ internal fun AiModelDialog(
     missingBytes: (PrimaryLlmModel) -> Long,
     bytesOnPhone: (PrimaryLlmModel) -> Long,
     freeBytes: () -> Long,
-    onChoose: (PrimaryLlmModel) -> Unit,
+    onDownload: (PrimaryLlmModel) -> Unit,
     onPause: () -> Unit,
     onImport: (PrimaryLlmModel) -> Unit,
     onDelete: (PrimaryLlmModel) -> Unit,
@@ -932,11 +932,6 @@ internal fun AiModelDialog(
                 modifier = Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    "Your chat, memory and settings stay the same when you switch.",
-                    color = Color(0xFF94A3B8),
-                    fontSize = 12.sp
-                )
                 PrimaryLlmModel.entries.forEach { model ->
                     // Read again when a download changes phase, an import ends or a model was deleted.
                     val importing = uiState.modelImportProgress != null
@@ -965,23 +960,15 @@ internal fun AiModelDialog(
                             androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 val busy = download.isActive || uiState.isGemmaLoadingMemory
                                 if (!onPhone) {
-                                    TextButton(enabled = !busy, onClick = { onChoose(model) }) {
+                                    TextButton(enabled = !busy, onClick = { onDownload(model) }) {
                                         Text(
-                                            if (missing < model.downloadSizeBytes) "Resume download" else "Download and use",
+                                            if (missing < model.downloadSizeBytes) "Resume download" else "Download",
                                             color = if (busy) Color(0xFF64748B) else moodTheme.secondaryAccent,
                                             fontWeight = FontWeight.SemiBold
                                         )
                                     }
                                     TextButton(enabled = !busy, onClick = { onImport(model) }) {
                                         Text("From file", color = Color(0xFF94A3B8))
-                                    }
-                                } else if (model != uiState.primaryModelChoice) {
-                                    TextButton(enabled = !busy, onClick = { onChoose(model) }) {
-                                        Text(
-                                            "Use this model",
-                                            color = if (busy) Color(0xFF64748B) else moodTheme.secondaryAccent,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
                                     }
                                 }
                                 if (deletable) {
@@ -1207,7 +1194,7 @@ internal fun HardwareAccelerationDialog(
     whisperLatencyMs: Long,
     temperature: Float = 0.7f,
     maxContextTokensCap: Int = 0,
-    autoUnloadDelaySec: Int = 120,
+    autoUnloadDelaySec: Int = 0,
     moodTheme: BlobMoodTheme,
     onSelectPrimaryBackend: (HardwareInferenceBackend) -> Unit,
     onSelectWhisperBackend: (HardwareInferenceBackend) -> Unit,
@@ -1300,6 +1287,13 @@ internal fun HardwareAccelerationDialog(
                 }
 
                 Spacer(modifier = Modifier.height(4.dp))
+
+                Text(
+                    text = "Create image follows this choice too. On Auto your first pictures time the GPU and the CPU, and the faster one is used from then on.",
+                    color = Color(0xFF94A3B8),
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp
+                )
 
                 Text(
                     text = "2. Whisper Multilingual STT:",
@@ -1491,9 +1485,9 @@ internal fun HardwareAccelerationDialog(
                         }
                     }
 
-                    Text("Background RAM Unload", color = Color(0xFFCBD5E1), fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                    Text("Keep Model Loaded in Background", color = Color(0xFFCBD5E1), fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(60 to "1 min", 120 to "2 min", 300 to "5 min", 0 to "Off").forEach { (sec, label) ->
+                        listOf(0 to "Always", 300 to "5 min", 120 to "2 min", 60 to "1 min").forEach { (sec, label) ->
                             val active = autoUnloadDelaySec == sec
                             Box(
                                 modifier = Modifier
@@ -1620,7 +1614,6 @@ internal fun ModelContextInspectorDialog(
     uiState: AssistantUiState,
     onUnloadModel: () -> Unit,
     onCompressContext: () -> Unit,
-    onSwitchModel: () -> Unit,
     onOpenHardwareSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1745,15 +1738,11 @@ internal fun ModelContextInspectorDialog(
             }
         },
         dismissButton = {
-            Row {
-                TextButton(onClick = {
-                    onDismiss()
-                    onSwitchModel()
-                }) { Text("Switch Model", color = Color(0xFFCBD5E1)) }
-                TextButton(onClick = {
-                    onDismiss()
-                    onOpenHardwareSettings()
-                }) { Text("Tune", color = Color(0xFFCBD5E1)) }
+            TextButton(onClick = {
+                onDismiss()
+                onOpenHardwareSettings()
+            }) {
+                Text("Tune Inference", color = Color(0xFFCBD5E1))
             }
         }
     )

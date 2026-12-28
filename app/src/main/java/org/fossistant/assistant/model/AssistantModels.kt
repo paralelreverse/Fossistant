@@ -38,8 +38,30 @@ data class ToolExecutionResult(
     /** A call / message / email that waits for the user's "yes" before it is executed. */
     val awaitingConfirmation: Boolean = false,
     /** A chart, infographic or search photos drawn with the answer. */
-    val visual: ToolVisual? = null
+    val visual: ToolVisual? = null,
+    /** The tool opened something the user has to finish, so Gemma's "done" reply would be wrong. */
+    val needsUser: Boolean = false,
+    /** Set while the action can be taken back with the chip's Undo button. */
+    val undo: CalendarUndo? = null,
+    /** The user took the action back. */
+    val undone: Boolean = false,
+    /** Like [undo], for a list, reminder or scheduled task that was changed or deleted. */
+    val undoSaved: SavedUndo? = null
 )
+
+/** A calendar event the assistant added. Undo removes it only while its title and start are still these. */
+@Serializable
+data class CalendarUndo(val eventId: Long, val title: String, val startMs: Long)
+
+/**
+ * Saved items as they were [before] the assistant changed them and [after] it (null: deleted), as JSON. Undo puts
+ * them back only while they are still as the assistant left them.
+ */
+@Serializable
+data class SavedUndo(val kind: Kind, val label: String, val before: List<String>, val after: List<String?>) {
+    @Serializable
+    enum class Kind { NOTE, REMINDER, TASK }
+}
 
 /**
  * Supported multimodal attachment types for large text, audio, video, and image processing.

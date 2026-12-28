@@ -10,7 +10,6 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.provider.AlarmClock
-import android.provider.CalendarContract
 import android.provider.MediaStore
 import android.telephony.SmsManager
 import android.view.KeyEvent
@@ -147,8 +146,7 @@ class DeviceAndWebToolExecutor(
             )
             "create_calendar_event" -> createCalendarEvent(
                 title = request.arguments["title"] ?: request.arguments["raw_request"] ?: "Event",
-                StartTimeEpochMs = request.arguments["start_ms"]?.toLongOrNull(),
-                timeSpec = request.arguments["time"]
+                time = request.arguments["time"].orEmpty()
             )
             "create_note" -> {
                 val title = request.arguments["title"] ?: "Quick Note"
@@ -349,6 +347,21 @@ class DeviceAndWebToolExecutor(
                 title = request.arguments["title"].orEmpty(),
                 content = request.arguments["content"].orEmpty()
             ) ?: ToolExecutionResult("create_pdf", false, "PDF export isn't available.")
+            "set_reminder" -> org.fossistant.assistant.FossistantApp.instance?.features?.setReminderFromTool(
+                text = request.arguments["text"].orEmpty(),
+                time = request.arguments["time"].orEmpty(),
+                repeat = request.arguments["repeat"].orEmpty()
+            ) ?: ToolExecutionResult("set_reminder", false, "Reminders aren't available.")
+            "manage_reminders" -> org.fossistant.assistant.FossistantApp.instance?.features?.manageRemindersFromTool(
+                action = request.arguments["action"].orEmpty(),
+                which = request.arguments["which"].orEmpty(),
+                time = request.arguments["time"].orEmpty()
+            ) ?: ToolExecutionResult("manage_reminders", false, "Reminders aren't available.")
+            "update_list" -> org.fossistant.assistant.FossistantApp.instance?.features?.updateListFromTool(
+                title = request.arguments["title"].orEmpty(),
+                items = request.arguments["items"].orEmpty(),
+                action = request.arguments["action"].orEmpty()
+            ) ?: ToolExecutionResult("update_list", false, "Notes store is unavailable.")
             "schedule_task" -> org.fossistant.assistant.FossistantApp.instance?.features?.scheduleFromTool(
                 instruction = request.arguments["instruction"].orEmpty(),
                 time = request.arguments["time"].orEmpty(),
@@ -602,17 +615,25 @@ class DeviceAndWebToolExecutor(
             val isGpsGranted = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
                 ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
             if (!isGpsGranted) return null
-            val loc = lm.getLastKnownLocation(android.location.LocationManager.GPS_PROVIDER)
-                ?: lm.getLastKnownLocation(android.location.LocationManager.NETWORK_PROVIDER)
-                ?: lm.getLastKnownLocation(android.location.LocationManager.PASSIVE_PROVIDER)
-                ?: requestFreshLocation(lm)
+            // The newest one: a GPS fix can be days old and from another city.
+            val known = listOf(
+                android.location.LocationManager.GPS_PROVIDER,
+                android.location.LocationManager.NETWORK_PROVIDER,
+                android.location.LocationManager.PASSIVE_PROVIDER
+            ).mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }
+                .maxByOrNull { it.elapsedRealtimeNanos }
+            val ageMs = known?.let { (android.os.SystemClock.elapsedRealtimeNanos() - it.elapsedRealtimeNanos) / 1_000_000 }
+            val loc = if (ageMs != null && ageMs < FRESH_LOCATION_MS) known else requestFreshLocation(lm) ?: known
             if (loc != null) Pair(loc.latitude, loc.longitude) else null
         } catch (_: Exception) {
             null
         }
     }
 
-    /** Asks for a current fix (Android 11+) when no last-known location exists, waiting at most 4 seconds. */
+    /** A last-known location this recent is used as it is. */
+    private val FRESH_LOCATION_MS = 30 * 60_000L
+
+    /** Asks for a current fix (Android 11+) when no recent location is known, waiting at most 4 seconds. */
     @android.annotation.SuppressLint("MissingPermission")
     private fun requestFreshLocation(lm: android.location.LocationManager): android.location.Location? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
@@ -720,13 +741,17 @@ class DeviceAndWebToolExecutor(
         }
     }
 
-    private fun decodeWmoWeatherCode(code: Int): String = when (code) {
+    internal fun decodeWmoWeatherCode(code: Int): String = when (code) {
         0 -> "Clear sky"
-        1, 2, 3 -> "Partly cloudy"
+        1, 2 -> "Partly cloudy"
+        3 -> "Overcast"
         45, 48 -> "Foggy"
         51, 53, 55 -> "Drizzle"
+        56, 57 -> "Freezing drizzle"
         61, 63, 65 -> "Rain"
-        71, 73, 75 -> "Snowfall"
+        66, 67 -> "Freezing rain"
+        71, 73, 75, 77 -> "Snowfall"
+        85, 86 -> "Snow showers"
         80, 81, 82 -> "Rain showers"
         95, 96, 99 -> "Thunderstorm"
         else -> "Moderate conditions"
@@ -802,6 +827,8 @@ class DeviceAndWebToolExecutor(
         }
     }
 
+    private val BRIDGE_ERROR_REGEX = Regex("^[\\w -]{1,30} (?:error|failed): ", RegexOption.IGNORE_CASE)
+
     internal fun isBridgeSuccess(message: String): Boolean {
         val m = message.trim()
         if (m.isEmpty()) return false
@@ -810,12 +837,16 @@ class DeviceAndWebToolExecutor(
             "Could not",
             "Couldn't",
             "No recent",
+            "No notifications",
+            "No active",
             "Error:",
             "Unable",
             "In-app search failed",
             "Cannot"
         )
-        return failurePrefixes.none { m.startsWith(it, ignoreCase = true) }
+        return failurePrefixes.none { m.startsWith(it, ignoreCase = true) } &&
+            // "Audiobook playback error: ...", "AppSearch query failed: ..."
+            !BRIDGE_ERROR_REGEX.containsMatchIn(m)
     }
 
     fun setFlashlight(enabled: Boolean): ToolExecutionResult {
@@ -846,12 +877,9 @@ class DeviceAndWebToolExecutor(
             val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
             val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
             val currentPct = (current * 100) / max
-            val targetPct = when {
-                levelSpec.startsWith("+") -> (currentPct + (levelSpec.drop(1).toIntOrNull() ?: 20)).coerceIn(0, 100)
-                levelSpec.startsWith("-") -> (currentPct - (levelSpec.drop(1).toIntOrNull() ?: 20)).coerceIn(0, 100)
-                else -> (levelSpec.toIntOrNull() ?: 50).coerceIn(0, 100)
-            }
-            val targetIndex = ((targetPct * max) / 100).coerceIn(0, max)
+            val targetPct = SystemControls.relativePercent(levelSpec, currentPct)
+                ?: return ToolExecutionResult("set_volume", false, "Say a volume from 0 to 100, or +20 / -20.")
+            val targetIndex = SystemControls.volumeStep(targetPct, current, max, SystemControls.isRelative(levelSpec))
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetIndex, AudioManager.FLAG_SHOW_UI)
             ToolExecutionResult("set_volume", true, "Media volume set to $targetPct%")
         } catch (e: Exception) {
@@ -962,39 +990,7 @@ class DeviceAndWebToolExecutor(
         }
     }
 
-    fun createCalendarEvent(
-        title: String,
-        StartTimeEpochMs: Long? = null,
-        timeSpec: String? = null
-    ): ToolExecutionResult {
-        val cleanTitle = title.trim().ifBlank { "Event" }
-        val startMs = StartTimeEpochMs ?: AppShortcutsAndAssistantApiBridge.parseEventStartMs(timeSpec)
-        val whenFormatted = java.text.DateFormat.getDateTimeInstance(
-            java.text.DateFormat.SHORT,
-            java.text.DateFormat.SHORT
-        ).format(java.util.Date(startMs))
-        if (context == null) {
-            return ToolExecutionResult(
-                "create_calendar_event",
-                true,
-                "Created calendar event '$cleanTitle' at $whenFormatted",
-                rawPayload = """{"title":"$cleanTitle","start_ms":$startMs}"""
-            )
-        }
-        return try {
-            val intent = Intent(Intent.ACTION_INSERT).apply {
-                data = CalendarContract.Events.CONTENT_URI
-                putExtra(CalendarContract.Events.TITLE, cleanTitle)
-                putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMs)
-                putExtra(CalendarContract.EXTRA_EVENT_END_TIME, startMs + 3_600_000L)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-            ToolExecutionResult("create_calendar_event", true, "Created calendar event: $cleanTitle ($whenFormatted)")
-        } catch (e: Exception) {
-            ToolExecutionResult("create_calendar_event", false, "Calendar error: ${e.message}")
-        }
-    }
+    fun createCalendarEvent(title: String, time: String): ToolExecutionResult = CalendarEvents.add(context, title, time)
 
     /**
      * Web search without API keys: Brave Search's results page, then DuckDuckGo's, then Wikipedia's search API

@@ -35,9 +35,6 @@ class AiMemoryManager(
     private val storeLock = Any()
     private val internalList = CopyOnWriteArrayList<MemoryFact>()
     private val diskLoaded = AtomicBoolean(false)
-    @Volatile
-    private var clearedBeforeLoad = false
-    private val removedIdsBeforeLoad = java.util.Collections.synchronizedSet(HashSet<String>())
     private val diskWriter by lazy {
         Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "AiMemoryWriter").apply { isDaemon = true }
@@ -59,8 +56,13 @@ class AiMemoryManager(
 
     /** Loads persisted memory facts once from disk (safe to run off the Main thread). */
     fun loadIfNeeded() {
-        if (!diskLoaded.compareAndSet(false, true)) return
-        loadFromDisk()
+        if (diskLoaded.get()) return
+        // Everything that changes the list loads it first; saving a half-loaded one would wipe the rest.
+        synchronized(storeLock) {
+            if (diskLoaded.get()) return
+            loadFromDisk()
+            diskLoaded.set(true)
+        }
     }
 
     private fun memoryFile(): File? {
@@ -106,6 +108,7 @@ class AiMemoryManager(
 
     fun rememberFact(factText: String, category: String = "USER_FACT"): MemoryFact {
         val cleaned = factText.trim()
+        loadIfNeeded()
         synchronized(storeLock) {
             val existing = internalList.firstOrNull { it.fact.equals(cleaned, ignoreCase = true) }
             if (existing != null) return existing
@@ -130,8 +133,8 @@ class AiMemoryManager(
         rememberFact(factText, category)
 
     fun removeFact(id: String) {
+        loadIfNeeded()
         val removed = synchronized(storeLock) {
-            if (!diskLoaded.get()) removedIdsBeforeLoad.add(id)
             val changed = internalList.removeAll { it.id == id }
             if (changed) {
                 _facts.value = internalList.toList()
@@ -145,9 +148,8 @@ class AiMemoryManager(
     fun removeMemoryFact(id: String) = removeFact(id)
 
     fun clearAll() {
+        loadIfNeeded()
         val hadFacts = synchronized(storeLock) {
-            if (!diskLoaded.get()) clearedBeforeLoad = true
-            removedIdsBeforeLoad.clear()
             val changed = internalList.isNotEmpty()
             internalList.clear()
             _facts.value = emptyList()
@@ -228,14 +230,13 @@ class AiMemoryManager(
 
     private fun loadFromDisk() {
         synchronized(storeLock) {
-            if (clearedBeforeLoad) return
+            val file = memoryFile() ?: return
             try {
-                val file = memoryFile() ?: return
                 if (file.exists()) {
                     val loaded = json.decodeFromString<List<MemoryFact>>(file.readText()).take(MAX_MEMORY_FACTS)
                     val existing = internalList.toList()
                     val existingIds = existing.mapTo(HashSet()) { it.id }
-                    val merged = (existing + loaded.filter { it.id !in existingIds && it.id !in removedIdsBeforeLoad })
+                    val merged = (existing + loaded.filter { it.id !in existingIds })
                         .take(MAX_MEMORY_FACTS)
                     internalList.clear()
                     internalList.addAll(merged)
@@ -243,6 +244,8 @@ class AiMemoryManager(
                 }
             } catch (t: Throwable) {
                 runCatching { org.fossistant.assistant.util.AppLogger.w("AiMemoryManager", "Failed loading AI memory: ${t.message}", t) }
+                // The next saved fact replaces the file; keep what's in it.
+                runCatching { file.copyTo(File(file.parentFile, "${file.name}.unreadable"), overwrite = true) }
             }
         }
     }

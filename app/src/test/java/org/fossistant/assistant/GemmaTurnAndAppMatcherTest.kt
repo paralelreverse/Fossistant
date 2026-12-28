@@ -375,7 +375,7 @@ class GemmaTurnAndAppMatcherTest {
         assertTrue(navResult.success)
         assertEquals("navigate_to", navResult.toolName)
 
-        val calResult = toolExecutor.createCalendarEvent("Doctor Appointment", null)
+        val calResult = toolExecutor.createCalendarEvent("Doctor Appointment", "friday 10:00")
         assertTrue(calResult.success)
         assertEquals("create_calendar_event", calResult.toolName)
     }

@@ -11,23 +11,27 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.Request
 import org.fossistant.assistant.BuildConfig
+import org.fossistant.assistant.FossistantApp
 import org.fossistant.assistant.R
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Looks for a newer Fossistant release on GitHub, at most once a day, and posts one notification per new version.
- * Tapping the notification downloads that release's APK at once: it opens the APK file's own link in the browser,
- * not the release page. GitHub's "latest" release is never a pre-release or a draft, so those are not offered.
+ * Looks for a newer Fossistant release on GitHub, at most once a day unless that is switched off in Settings (or
+ * when the user asks, [checkNow]), and posts one notification per new version.
+ * Tapping the notification opens [org.fossistant.assistant.ui.UpdateActivity], which downloads that release's APK and
+ * installs it with [AppUpdater]; the browser is only the way out when that fails. GitHub's "latest" release is never a pre-release or a draft, so those are not offered.
  */
 object UpdateChecker {
     private const val TAG = "UpdateChecker"
     private const val LATEST_RELEASE_API = "https://api.github.com/repos/paralelreverse/Fossistant/releases/latest"
     private const val CHANNEL_ID = "app_updates"
-    private const val NOTIFICATION_ID = 4107
+    private const val NOTIFICATION_ID = 4111 // 4107-4110 belong to the foreground services
+    private val SHA256_DIGEST = Regex("sha256:([0-9a-fA-F]{64})")
     private const val PREFS = "fossistant_updates"
     private const val KEY_NEXT_CHECK = "next_check_ms"
     private const val KEY_NOTIFIED_VERSION = "notified_version"
@@ -35,11 +39,38 @@ object UpdateChecker {
     private const val RETRY_AFTER_FAILURE_MS = 60L * 60 * 1000
     private const val MAX_RESPONSE_BYTES = 512 * 1024
 
-    /** One file attached to a release. */
-    internal data class ReleaseAsset(val name: String, val url: String, val sizeBytes: Long)
+    /** One file attached to a release; [sha256] as GitHub computed it on upload. */
+    internal data class ReleaseAsset(val name: String, val url: String, val sizeBytes: Long, val sha256: String? = null)
 
     /** A published release: its tag ("v1.2.0") and the APK to download. */
     internal data class Release(val tag: String, val apk: ReleaseAsset)
+
+    /** What [checkNow] found, in words for the user. */
+    internal sealed interface Result {
+        val title: String
+        val message: String
+
+        data class Available(val release: Release) : Result {
+            override val title get() = "Fossistant ${release.version} is available"
+            override val message
+                get() = "You have $installedVersion. Fossistant can download the update${release.sizeText} and install it. " +
+                    "Your chats and models stay."
+        }
+        data object UpToDate : Result {
+            override val title get() = "No update"
+            override val message get() = "You have the latest version ($installedVersion)."
+        }
+        data object Failed : Result {
+            override val title get() = "Couldn't check"
+            override val message get() = "GitHub didn't answer. Check your internet connection and try again."
+        }
+    }
+
+    private val Release.version get() = versionNumbers(tag).joinToString(".")
+    private val Release.sizeText get() = if (apk.sizeBytes > 0) " (${apk.sizeBytes / (1024 * 1024)} MB)" else ""
+
+    /** "1.2.0", without the build's "-slim". */
+    val installedVersion: String get() = versionNumbers(BuildConfig.VERSION_NAME).joinToString(".")
 
     private val checking = AtomicBoolean(false)
 
@@ -49,10 +80,10 @@ object UpdateChecker {
 
     /**
      * Checks in the background when a day has passed since the last check (an hour after a failed one). Cheap to call
-     * on every screen resume.
+     * on every screen resume. Does nothing while it's switched off, or before the setup has told the user about it.
      */
     fun checkIfDue(context: Context, scope: CoroutineScope) {
-        if (System.currentTimeMillis() < nextCheckAtMs || !checking.compareAndSet(false, true)) return
+        if (!isAllowed() || System.currentTimeMillis() < nextCheckAtMs || !checking.compareAndSet(false, true)) return
         val app = context.applicationContext
         scope.launch(Dispatchers.IO) {
             try {
@@ -60,6 +91,7 @@ object UpdateChecker {
                 nextCheckAtMs = prefs.getLong(KEY_NEXT_CHECK, 0L)
                 if (System.currentTimeMillis() < nextCheckAtMs) return@launch
                 delay(5_000) // out of the way of app start-up
+                if (!isAllowed()) return@launch // switched off meanwhile
                 val result = runCatching { fetchLatestRelease() }
                     .onFailure { AppLogger.w(TAG, "Update check failed: ${it.message}") }
                 nextCheckAtMs = System.currentTimeMillis() + if (result.isSuccess) CHECK_EVERY_MS else RETRY_AFTER_FAILURE_MS
@@ -83,6 +115,29 @@ object UpdateChecker {
         }
     }
 
+    internal fun isAllowed() = FossistantApp.updateChecksEnabled && FossistantApp.isOnboardingCompleted
+
+    /** Checks right away because the user asked, also with the daily check switched off. */
+    internal suspend fun checkNow(context: Context): Result = withContext(Dispatchers.IO) {
+        val release = try {
+            fetchLatestRelease()
+        } catch (e: Exception) {
+            AppLogger.w(TAG, "Update check failed: ${e.message}")
+            return@withContext Result.Failed
+        }
+        nextCheckAtMs = System.currentTimeMillis() + CHECK_EVERY_MS
+        val result = resultFor(release, BuildConfig.VERSION_NAME)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().apply {
+            putLong(KEY_NEXT_CHECK, nextCheckAtMs)
+            // Shown on screen, so no notification about the same version.
+            if (result is Result.Available) putString(KEY_NOTIFIED_VERSION, result.release.tag)
+        }.apply()
+        result
+    }
+
+    internal fun resultFor(release: Release?, installed: String): Result =
+        if (release != null && isNewer(release.tag, installed)) Result.Available(release) else Result.UpToDate
+
     /** The latest release with an APK, or null when there is none; throws when GitHub can't be reached. */
     private fun fetchLatestRelease(): Release? {
         val request = Request.Builder()
@@ -101,14 +156,39 @@ object UpdateChecker {
         val assetsJson = json.optJSONArray("assets") ?: return null
         val assets = (0 until assetsJson.length()).mapNotNull { i ->
             assetsJson.optJSONObject(i)?.let {
-                ReleaseAsset(it.optString("name"), it.optString("browser_download_url"), it.optLong("size"))
+                ReleaseAsset(it.optString("name"), it.optString("browser_download_url"), it.optLong("size"), sha256Of(it.optString("digest")))
             }
         }
         return pickApk(assets)?.let { Release(tag, it) }
     }
 
+    /** The hash in GitHub's "sha256:..." digest, null when there is none. */
+    internal fun sha256Of(digest: String): String? = SHA256_DIGEST.matchEntire(digest)?.groupValues?.get(1)?.lowercase()
+
+    /** Opens the APK's own link in the browser, which downloads it. */
+    internal fun downloadIntent(release: Release): Intent = Intent(Intent.ACTION_VIEW, Uri.parse(release.apk.url))
+        .addCategory(Intent.CATEGORY_BROWSABLE)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        .apply {
+            // Resolved like a plain web link, so the browser downloads the file instead of an app that
+            // opens GitHub links (such as the GitHub app) showing a page.
+            selector = Intent(Intent.ACTION_VIEW, Uri.parse("https://")).addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+
     /** Posts the "update available" notice; false when notifications are off (the next check tries again). */
     private fun notifyUpdate(context: Context, release: Release): Boolean {
+        val text = "Tap to download${release.sizeText} and install it. Your chats and models stay."
+        val open = Intent(context, org.fossistant.assistant.ui.UpdateActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return post(context, "Fossistant ${release.version} is available", text, open)
+    }
+
+    /** After an update by [AppUpdater], which closed the app: a way back in. */
+    internal fun notifyUpdated(context: Context) {
+        val open = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return
+        post(context, "Fossistant was updated to $installedVersion", "Tap to open it.", open)
+    }
+
+    private fun post(context: Context, title: String, text: String, open: Intent): Boolean {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return false
         if (!manager.areNotificationsEnabled()) return false
         manager.createNotificationChannel(
@@ -116,26 +196,15 @@ object UpdateChecker {
                 description = "Tells you when a new version of Fossistant is out."
             }
         )
-        val download = Intent(Intent.ACTION_VIEW, Uri.parse(release.apk.url))
-            .addCategory(Intent.CATEGORY_BROWSABLE)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            .apply {
-                // Resolved like a plain web link, so the browser downloads the file instead of an app that
-                // opens GitHub links (such as the GitHub app) showing a page.
-                selector = Intent(Intent.ACTION_VIEW, Uri.parse("https://")).addCategory(Intent.CATEGORY_BROWSABLE)
-            }
         val tapIntent = PendingIntent.getActivity(
             context,
             NOTIFICATION_ID,
-            download,
+            open,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val version = versionNumbers(release.tag).joinToString(".")
-        val size = if (release.apk.sizeBytes > 0) " (${release.apk.sizeBytes / (1024 * 1024)} MB)" else ""
-        val text = "Tap to download the update$size, then open it to install. Your chats and models stay."
         val notification = Notification.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_assistant)
-            .setContentTitle("Fossistant $version is available")
+            .setContentTitle(title)
             .setContentText(text)
             .setStyle(Notification.BigTextStyle().bigText(text))
             .setContentIntent(tapIntent)

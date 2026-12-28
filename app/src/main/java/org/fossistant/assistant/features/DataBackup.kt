@@ -57,9 +57,12 @@ object DataBackup {
     private const val SALT_BYTES = 16
     private const val IV_BYTES = 12
     private const val PBKDF2_ITERATIONS = 120_000
-    internal const val MAX_ZIP_ENTRIES = 2_000
-    internal const val MAX_TOTAL_UNCOMPRESSED_BYTES = 128L * 1024 * 1024
-    internal const val MAX_SINGLE_ENTRY_BYTES = 32L * 1024 * 1024
+    // Bounds against a damaged or hostile zip. An hour of recording is 115 MB, so they must leave room for the
+    // recordings an export contains; import() also stays within the phone's free space.
+    internal const val MAX_ZIP_ENTRIES = 20_000
+    internal const val MAX_TOTAL_UNCOMPRESSED_BYTES = 8L * 1024 * 1024 * 1024
+    internal const val MAX_SINGLE_ENTRY_BYTES = 2L * 1024 * 1024 * 1024
+    private const val FREE_SPACE_MARGIN_BYTES = 200L * 1024 * 1024
     private val UNSAFE_FILENAME_REGEX = Regex("[^A-Za-z0-9._-]")
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -157,9 +160,9 @@ object DataBackup {
                     if (readLen == ENCRYPTED_MAGIC.size && header.contentEquals(ENCRYPTED_MAGIC)) {
                         if (password.isBlank()) throw PasswordRequiredException()
                         decryptStreamToFile(buffered, decryptedTemp, password)
-                        decryptedTemp.inputStream().use { plain -> extractZipSafely(plain, staging) }
+                        decryptedTemp.inputStream().use { plain -> extractZipSafely(plain, staging, maxTotalBytes = importLimit(staging)) }
                     } else {
-                        extractZipSafely(buffered, staging)
+                        extractZipSafely(buffered, staging, maxTotalBytes = importLimit(staging))
                     }
                 } ?: error("Couldn't open the backup file.")
                 val manifest = File(staging, "manifest.json").takeIf { it.exists() }
@@ -190,7 +193,7 @@ object DataBackup {
                     val safeName = sanitizeAttachmentFileName(file.name) ?: return@forEach
                     val target = File(attachmentsDir, safeName).canonicalFile
                     if (!target.path.startsWith(attachmentsCanonicalPrefix)) return@forEach
-                    file.copyTo(target, overwrite = true)
+                    moveInto(file, target)
                     attachmentCount++
                 }
                 var fileCount = 0
@@ -209,7 +212,7 @@ object DataBackup {
                     if (file.name.endsWith(".json") && oldFilesDir.isNotEmpty()) {
                         target.writeText(file.readText().replace(oldFilesDir, files.absolutePath))
                     } else {
-                        file.copyTo(target, overwrite = true)
+                        moveInto(file, target)
                     }
                     fileCount++
                 }
@@ -228,6 +231,16 @@ object DataBackup {
                 decryptedTemp.delete()
             }
         }
+    }
+
+    /** How much an import may unpack: what fits on the phone, with some space left over. */
+    private fun importLimit(dir: File): Long =
+        (dir.usableSpace - FREE_SPACE_MARGIN_BYTES).coerceIn(0L, MAX_TOTAL_UNCOMPRESSED_BYTES)
+
+    /** Moves an unpacked file into place; same storage, so a large recording doesn't need its space twice. */
+    private fun moveInto(source: File, target: File) {
+        target.delete()
+        if (!source.renameTo(target)) source.copyTo(target, overwrite = true)
     }
 
     /** Safely unpacks [input] into [stagingDir], enforcing zip-slip and zip-bomb bounds. */
@@ -267,7 +280,7 @@ object DataBackup {
                                 "Backup entry ${entry.name} exceeds size limit."
                             }
                             require(totalBytes <= maxTotalBytes) {
-                                "Backup exceeds uncompressed size limit."
+                                "This backup is too large for the free space on this phone."
                             }
                             dest.write(buffer, 0, read)
                         }

@@ -54,6 +54,17 @@ internal suspend fun listenOnce(scope: CoroutineScope, language: SupportedLangua
     }
 }
 
+/**
+ * After [listenOnce] came back empty: silence takes seconds, so an answer within [QUICK_FAILURE_MS] means the
+ * microphone didn't open. Waits then, instead of trying again and again without a pause.
+ */
+internal suspend fun pauseIfMicrophoneFailed(startedAtMs: Long) {
+    if (System.currentTimeMillis() - startedAtMs < QUICK_FAILURE_MS) delay(MICROPHONE_RETRY_MS)
+}
+
+private const val QUICK_FAILURE_MS = 1_500L
+private const val MICROPHONE_RETRY_MS = 2_000L
+
 /** Waits until the assistant has finished speaking (and gives speech up to 2 s to start). */
 internal suspend fun awaitSpeechDone() {
     val tts = FossistantApp.instance?.ttsEngine ?: return
@@ -87,8 +98,13 @@ class InterpreterSession(private val scope: CoroutineScope) {
             _state.update { it.copy(running = true, status = "Listening…") }
             while (isActive) {
                 _state.update { it.copy(status = "Listening… speak ${first.displayName} or ${second.displayName}") }
+                val listeningSince = System.currentTimeMillis()
                 val heard = listenOnce(this, SupportedLanguage.AUTO).trim()
-                if (heard.isEmpty()) continue
+                if (heard.isEmpty()) {
+                    app.sttEngine.lastError.value?.let { error -> _state.update { it.copy(status = error) } }
+                    pauseIfMicrophoneFailed(listeningSince)
+                    continue
+                }
                 val detected = app.sttEngine.lastDetectedLanguage.value
                 val (from, to) = directionFor(detected, first, second)
                 _state.update { it.copy(status = "Translating into ${to.displayName}…") }
@@ -108,7 +124,13 @@ class InterpreterSession(private val scope: CoroutineScope) {
                 app.ttsEngine.speakFast(translation, flushQueue = true, languageTag = to.code)
                 awaitSpeechDone()
             }
-        }.also { it.invokeOnCompletion { _state.update { s -> s.copy(running = false, status = "") } } }
+        }.also {
+            it.invokeOnCompletion {
+                _state.update { s -> s.copy(running = false, status = "") }
+                // Or the next chat answer would be read in the interpreter's last language.
+                app.ttsEngine.restoreChosenVoice()
+            }
+        }
     }
 
     fun stop() {
@@ -201,8 +223,12 @@ class LiveScreenShareService : Service() {
         awaitSpeechDone()
         while (scope.isActive) {
             accessibility.updateBlobState(BlobActivityState.USER_TALKING)
+            val listeningSince = System.currentTimeMillis()
             val question = listenOnce(scope, FossistantApp.screenShareLanguage).trim()
-            if (question.isEmpty()) continue
+            if (question.isEmpty()) {
+                pauseIfMicrophoneFailed(listeningSince)
+                continue
+            }
             accessibility.updateBlobState(BlobActivityState.AI_REASONING)
             val screenshot = accessibility.captureScreenshotJpeg()
             val attachments = screenshot?.let { bytes ->

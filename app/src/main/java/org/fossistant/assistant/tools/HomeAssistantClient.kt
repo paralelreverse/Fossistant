@@ -84,7 +84,7 @@ class HomeAssistantClient(
             http.newCall(request("/api/services/${entity.domain}/$service").post(body).build()).execute().use { response ->
                 if (response.isSuccessful) {
                     cachedEntities = null
-                    ToolExecutionResult("home_assistant", true, doneMessage(verb, entity, value))
+                    ToolExecutionResult("home_assistant", true, doneMessage(verb, entity, value.trim().removeSuffix("%").trim()))
                 } else {
                     fail("Home Assistant refused ${entity.domain}.$service for ${entity.name} (HTTP ${response.code}).")
                 }
@@ -104,7 +104,7 @@ class HomeAssistantClient(
         http.newCall(request("/api/states").get().build()).execute().use { response ->
             if (response.code == 401) throw IllegalStateException("the access token was rejected")
             if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code}")
-            val array = JSONArray(org.fossistant.assistant.util.SharedHttp.readCappedText(response.body, 2 * 1024 * 1024))
+            val array = JSONArray(org.fossistant.assistant.util.SharedHttp.readCappedText(response.body, 8 * 1024 * 1024))
             val fresh = (0 until array.length()).map { i ->
                 val obj = array.getJSONObject(i)
                 val attributes = obj.optJSONObject("attributes") ?: JSONObject()

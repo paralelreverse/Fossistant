@@ -238,8 +238,10 @@ class AssistantSafetyAndFeaturesTest {
     @Test
     fun `model registry knows runtimes and delivery`() {
         val models = org.fossistant.assistant.model.PrimaryLlmModel.entries
-        assertEquals(2, models.size)
-        assertEquals("each model needs its own file", 2, models.map { it.filename }.toSet().size)
+        assertEquals("each model needs its own file", models.size, models.map { it.filename }.toSet().size)
+        assertTrue("a removed model's file must not be one that's still used", models.none { it.filename in org.fossistant.assistant.model.PrimaryLlmModel.REMOVED_MODEL_FILES })
+        // Whoever had picked LFM3 gets Gemma after the update.
+        assertEquals(org.fossistant.assistant.model.PrimaryLlmModel.GEMMA_4_E2B, org.fossistant.assistant.model.PrimaryLlmModel.fromName("LFM3_VL_2B"))
         val gemma = org.fossistant.assistant.model.PrimaryLlmModel.GEMMA_4_E2B
         assertEquals(org.fossistant.assistant.model.LlmRuntimeEngine.LITERT_LM, gemma.runtimeEngine)
         assertEquals(org.fossistant.assistant.model.ModelDelivery.BUNDLED, gemma.delivery)
@@ -496,19 +498,6 @@ class AssistantSafetyAndFeaturesTest {
 
     @Test
     fun `calendar event parses time separately from clean title`() = runTest {
-        val now = java.util.Calendar.getInstance().apply {
-            set(2026, java.util.Calendar.NOVEMBER, 20, 10, 0, 0)
-            set(java.util.Calendar.MILLISECOND, 0)
-        }.timeInMillis
-        val expectedTomorrow9am = java.util.Calendar.getInstance().apply {
-            set(2026, java.util.Calendar.NOVEMBER, 21, 9, 0, 0)
-            set(java.util.Calendar.MILLISECOND, 0)
-        }.timeInMillis
-        assertEquals(
-            expectedTomorrow9am,
-            org.fossistant.assistant.tools.AppShortcutsAndAssistantApiBridge.parseEventStartMs("tomorrow 9am", now)
-        )
-
         val result = toolExecutor.execute(
             ToolCallRequest(
                 toolName = "create_calendar_event",

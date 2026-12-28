@@ -12,9 +12,8 @@ enum class LlmRuntimeEngine(val badge: String) {
  * How a model file gets onto the device.
  * - [BUNDLED]: inside the full APK; unpacked to private storage on first launch and reused by slim updates. Slim
  *   downloads it.
- * - [DOWNLOAD]: never in an APK; downloaded when the user picks it.
  */
-enum class ModelDelivery { BUNDLED, DOWNLOAD }
+enum class ModelDelivery { BUNDLED }
 
 /**
  * Primary on-device language models. New, more capable small models only need an entry here: the runtime,
@@ -46,10 +45,6 @@ enum class PrimaryLlmModel(
     val hasMtpDrafter: Boolean = false,
     /** Takes voice prompts as recordings (Gemma Voice Input). */
     val supportsAudio: Boolean = false,
-    /** LiteRT can't parse this model's tool calls: tools go into the prompt as text and the app reads the calls. */
-    val manualToolCalls: Boolean = false,
-    /** The image encoder doesn't run on the GPU; always load it on the CPU. */
-    val cpuVisionOnly: Boolean = false,
     /**
      * Download for APKs that don't carry the model (slim). The file is streamed straight into private storage,
      * so the phone keeps exactly one copy. [downloadSha256] pins the exact build (for Gemma: the one the full APK
@@ -77,32 +72,15 @@ enum class PrimaryLlmModel(
         downloadUrl = org.fossistant.assistant.BuildConfig.GEMMA_MODEL_URL,
         downloadSizeBytes = 2_481_831_936L,
         downloadSha256 = "3bbd6af6e175fec302cf1a0ebbbf13a0dd15a446215e20abec980042d9f27415"
-    ),
-
-    /**
-     * Liquid AI's LFM3-VL-2B with a 32K context window (community conversion by Kavic). The official
-     * litert-community files stop at 4K, too little for the tools, the chat and search results together.
-     */
-    LFM3_VL_2B(
-        filename = "LFM3-VL-2B_int4_32k.litertlm",
-        displayName = "LFM3-VL 2B",
-        ramBadge = "1.78GB",
-        minBytes = 1_700_000_000L,
-        supportsThinking = true,
-        supportsVision = true,
-        runtimeEngine = LlmRuntimeEngine.LITERT_LM,
-        shortDescription = "Liquid AI LFM3-VL 2B (GPU • ~1.8GB RAM)",
-        detailedExplanation = "Liquid AI's 2B vision model. A smaller download that is good at reading photos and screenshots. Tool calls are newer and less tested than Gemma's.",
-        delivery = ModelDelivery.DOWNLOAD,
-        manualToolCalls = true,
-        cpuVisionOnly = true,
-        sourceUrl = "https://huggingface.co/Kavic/LFM3-VL-2B-litertlm",
-        downloadUrl = org.fossistant.assistant.BuildConfig.LFM3_MODEL_URL,
-        downloadSizeBytes = 1_778_787_436L,
-        downloadSha256 = "92a22f1a72303b8fca6e5c2c95a82a2226378361aa4ae49587141d0402ac37f4"
     );
 
     companion object {
+        /**
+         * Models earlier versions could download and this one no longer has. Their files are deleted at start-up,
+         * so an update gives their space back.
+         */
+        val REMOVED_MODEL_FILES = listOf("LFM3-VL-2B_int4_32k.litertlm")
+
         fun fromName(name: String?): PrimaryLlmModel = entries.firstOrNull { it.name == name } ?: GEMMA_4_E2B
     }
 }

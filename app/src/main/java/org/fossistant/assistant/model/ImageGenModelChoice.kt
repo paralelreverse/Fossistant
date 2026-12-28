@@ -9,7 +9,7 @@ data class ImageGenFile(
 )
 
 /**
- * On-device image generator (stable-diffusion.cpp, CPU). Runs DreamShaper 8 LCM, an SD 1.5 fine-tune with
+ * On-device image generator (stable-diffusion.cpp, GPU or CPU). Runs DreamShaper 8 LCM, an SD 1.5 fine-tune with
  * the LCM distillation merged in, using 4 steps and TAESD for fast on-device decoding.
  */
 enum class ImageGenModelChoice(

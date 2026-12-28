@@ -153,10 +153,6 @@ class ModelDownloadManager(private val context: Context) {
                 val items = itemsFor(model, whisper)
                 val total = items.sumOf { it.sizeBytes }
                 if (items.isNotEmpty()) {
-                    if (wifiOnly && !isOnUnmeteredNetwork()) {
-                        report(Progress(Phase.WAITING_FOR_WIFI, "Waiting for Wi-Fi…", 0L, total, model = model))
-                        awaitUnmeteredNetworkOrPermission()
-                    }
                     val needed = missingBytes(model, whisper) + SPACE_MARGIN_BYTES
                     if (freeBytes() < needed) {
                         throw IllegalStateException(
@@ -165,6 +161,11 @@ class ModelDownloadManager(private val context: Context) {
                     }
                     var done = 0L
                     for (item in items) {
+                        // Asked again before every file: Wi-Fi may be gone by the time the next one starts.
+                        if (this@ModelDownloadManager.wifiOnly.value && !isOnUnmeteredNetwork()) {
+                            report(Progress(Phase.WAITING_FOR_WIFI, "Waiting for Wi-Fi…", done, total, model = model))
+                            awaitUnmeteredNetworkOrPermission()
+                        }
                         download(item) { bytes, speed ->
                             report(Progress(Phase.DOWNLOADING, item.label, done + bytes, total, speed, model = model))
                         }
@@ -210,9 +211,18 @@ class ModelDownloadManager(private val context: Context) {
     /** Frees [model]'s space: its file, an unfinished download and the GPU programs made for it. */
     fun delete(model: PrimaryLlmModel) {
         if (isRunning && _progress.value.model == model) cancel()
-        listOf("", ".part", ".etag", ".tmp", ".import").forEach { File(modelsDir, model.filename + it).delete() }
+        deleteModelFiles(modelsDir, model.filename)
         deleteShaderCache(model.filename)
         AppLogger.i(TAG, "Deleted ${model.displayName}")
+    }
+
+    /** Frees the space of models this version no longer has ([PrimaryLlmModel.REMOVED_MODEL_FILES]). */
+    fun deleteRemovedModels() {
+        PrimaryLlmModel.REMOVED_MODEL_FILES.forEach { fileName ->
+            val freed = deleteModelFiles(modelsDir, fileName)
+            deleteShaderCache(fileName)
+            if (freed > 0) AppLogger.i(TAG, "Deleted $fileName, which this version no longer uses (${formatBytes(freed)})")
+        }
     }
 
     private fun deleteShaderCache(fileName: String) {
@@ -309,6 +319,14 @@ class ModelDownloadManager(private val context: Context) {
                 }
             }
         }
+
+        /** Deletes a model file and everything a download or import left next to it; returns the bytes freed. */
+        internal fun deleteModelFiles(dir: File, fileName: String): Long =
+            listOf("", ".part", ".etag", ".tmp", ".import").sumOf { suffix ->
+                val file = File(dir, fileName + suffix)
+                val size = file.length()
+                if (file.delete()) size else 0L
+            }
 
         fun formatBytes(bytes: Long): String = when {
             bytes >= 1_000_000_000L -> "%.2f GB".format(bytes / 1_000_000_000.0)

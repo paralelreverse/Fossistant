@@ -7,7 +7,6 @@ import org.fossistant.assistant.features.ChatExporter
 import org.fossistant.assistant.features.JsonListStore
 import org.fossistant.assistant.features.LocalNote
 import org.fossistant.assistant.features.isChecklistLine
-import org.fossistant.assistant.features.toggleNoteChecklistLine
 import org.fossistant.assistant.model.ChatMessage
 import org.fossistant.assistant.model.MediaAttachment
 import org.fossistant.assistant.model.MediaModality
@@ -70,16 +69,17 @@ class AppUpgradesTest {
             val note = LocalNote(title = "Groceries", content = "Header\n- [ ] Milk\n- [x] Bread", pinned = true)
             store.upsert(note)
 
-            val toggled = toggleNoteChecklistLine(note.content, 1)
+            val items = org.fossistant.assistant.features.checklistItemsOf(note.content)
+            val toggled = org.fossistant.assistant.features.composeNote(note.content, "Header", listOf(items[0].copy(checked = true), items[1]))
             assertEquals("Header\n- [x] Milk\n- [x] Bread", toggled)
-            assertEquals(toggled, toggleNoteChecklistLine(toggled, 0)) // non-checklist line unchanged
             assertFalse(isChecklistLine("Header"))
             assertTrue(isChecklistLine("- [ ] Milk"))
 
-            // Reload from disk via a second JsonListStore instance after writer flush
-            Thread.sleep(200)
-            val reloaded = JsonListStore(dir, "notes.json", LocalNote.serializer(), { it.id }, eagerLoad = true)
-            val saved = reloaded.get(note.id)
+            // Reload from disk via a second JsonListStore instance once the background writer is done
+            fun reload() = JsonListStore(dir, "notes.json", LocalNote.serializer(), { it.id }, eagerLoad = true).get(note.id)
+            val deadline = System.currentTimeMillis() + 10_000
+            while (reload() == null && System.currentTimeMillis() < deadline) Thread.sleep(20)
+            val saved = reload()
             assertTrue(saved != null)
             assertEquals("Groceries", saved?.title)
             assertTrue(saved?.pinned == true)

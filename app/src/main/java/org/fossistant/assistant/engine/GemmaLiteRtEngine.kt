@@ -221,13 +221,10 @@ class GemmaLiteRtEngine(
             field = value
         }
 
-    /** Sets LiteRT's process-wide conversation flags right before a Conversation is created. */
+    /** Sets LiteRT's process-wide constrained-decoding flag right before a Conversation is created. */
     @OptIn(com.google.ai.edge.litertlm.ExperimentalApi::class)
     private fun applyToolCallConstraint(withTools: Boolean) {
         com.google.ai.edge.litertlm.ExperimentalFlags.enableConversationConstrainedDecoding = withTools && strictToolCalls
-        // Dropping an answer's reasoning from the cache afterwards rewinds it. LFM3's convolution state can't be
-        // rewound, so its later answers would build on a wrong state; null is LiteRT's default.
-        com.google.ai.edge.litertlm.ExperimentalFlags.filterChannelContentFromKvCache = if (activeModel.manualToolCalls) false else null
     }
 
     /**
@@ -342,13 +339,6 @@ class GemmaLiteRtEngine(
     /** Every tool, for running a Gemma call LiteRT couldn't parse ([GemmaToolCallRecovery]). */
     private val recoveryTools by lazy { ToolSetInvoker(gemmaToolSet) }
 
-    /** The same tools as text schemas, for models whose tool calls the app reads itself (LFM3). */
-    private val lfm3Catalog by lazy { Lfm3ToolCatalog(gemmaToolSet) }
-
-    /** LFM3's tool results go back as a tool turn; if LiteRT refuses that role for its bundle, as a user turn. */
-    @Volatile
-    private var lfm3ToolRoleWorks = true
-
     /** Lock state the current Conversation was built for (no memory or history while locked). */
     @Volatile
     private var activeConversationLocked: Boolean = false
@@ -380,23 +370,6 @@ class GemmaLiteRtEngine(
         /** Time Gemma's hidden second pass gets after the answer is shown before it is stopped. */
         private const val HIDDEN_PASS_LIMIT_MS = 2_500L
 
-        /** Tool rounds per LFM3 turn before its text is taken as the answer. */
-        private const val LFM3_MAX_TOOL_ROUNDS = 5
-
-        /** Everyday tools written into LFM3's prompt; it finds the others with `search_tools`, so the prompt stays short. */
-        internal val LFM3_CORE_TOOLS = setOf(
-            "search_web", "get_weather", "calculate", "get_date_time", "open_app",
-            "set_alarm", "set_timer", "control_media", "change_device_setting",
-            "phone_action", "make_phone_call", "send_text_message", "remember_user_fact"
-        )
-
-        private const val LFM3_SEARCH_TOOLS_NAME = "search_tools"
-        private const val LFM3_SEARCH_TOOLS_SCHEMA =
-            "{\"name\":\"search_tools\",\"description\":\"Load specialist tools for calendar, notes, notifications, daily briefing, navigation, stopwatch, charts, diagrams, PDFs, reading webpages, scheduled tasks, screen control, smart home, connectors, app actions or health/recipes/email.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Keywords for the capability needed, e.g. 'calendar', 'note', 'chart', 'pdf', 'smart home', 'screen'\"}},\"required\":[\"query\"]}}"
-
-        private const val LFM3_CALL_FORMAT =
-            "To call a tool, write only:\n<tool_call>\n<function=tool_name>\n<parameter=input_name>\nvalue\n</parameter>\n</function>\n</tool_call>"
-
         /** Starts every user turn in voice mode; the system prompt says how to answer those. */
         const val VOICE_TAG = "[voice]"
 
@@ -421,14 +394,6 @@ class GemmaLiteRtEngine(
         const val APP_ACTIONS_GROUP = "app_actions"
         const val SCREEN_AGENT_GROUP = "screen_agent"
         const val NOTIFICATIONS_GROUP = "notifications"
-
-        private val OPTIONAL_GROUP_TOOLS = mapOf(
-            SMART_HOME_GROUP to listOf("smart_home"),
-            CONNECTORS_GROUP to listOf("use_connector"),
-            APP_ACTIONS_GROUP to listOf("find_app_actions", "run_app_action"),
-            SCREEN_AGENT_GROUP to listOf("control_screen"),
-            NOTIFICATIONS_GROUP to listOf("read_notifications", "reply_notification")
-        )
 
         private val SPECIAL_TOKEN_REGEX = Regex(
             "<\\|im_end\\|>|<\\|im_start\\|>|<\\|endoftext\\|>|<\\|turn\\|>|<turn\\|>|<end_of_turn>|<\\|eot_id\\|>|<eos>|<\\|think\\|>|<think>|</think>"
@@ -468,7 +433,8 @@ class GemmaLiteRtEngine(
         /** Tools whose result Gemma should put into words (the rest answer with their own short summary). */
         val TOOLS_NEEDING_ANSWER = setOf(
             "search_web", "read_webpage", "get_weather", "get_calendar_events", "get_daily_briefing",
-            "read_notifications", "read_notes", "use_connector", "assistant_feature", "find_app_actions", "control_screen"
+            "read_notifications", "read_notes", "use_connector", "assistant_feature", "find_app_actions", "control_screen",
+            "manage_reminders"
         )
         private const val DEGENERATE_RUN = 48
 
@@ -611,7 +577,6 @@ class GemmaLiteRtEngine(
      * Resolves the local path to the active [PrimaryLlmModel] file across Android storage,
      * extracting the bundled whole APK asset (`assets/models/<filename>`) on first use
      * so the model never needs to be downloaded.
-     * Both models remain saved in storage once unpacked so toggling between them is instantaneous!
      */
     fun resolveModelFile(onProgress: ((String) -> Unit)? = null, model: PrimaryLlmModel = activeModel): File? {
         val appContext = context
@@ -734,7 +699,7 @@ class GemmaLiteRtEngine(
 
                 if (unpackedSuccess && tempFile.length() > minBytes) {
                     if (targetFile.exists()) targetFile.delete()
-                    tempFile.renameTo(targetFile)
+                    if (!tempFile.renameTo(targetFile)) throw java.io.IOException("couldn't move the unpacked file into place")
                     return targetFile
                 } else {
                     lastEngineError = "Extracted model file size (${tempFile.length()} bytes) is incomplete."
@@ -820,7 +785,7 @@ class GemmaLiteRtEngine(
         earlierTopics: List<String> = emptyList(),
         toolGroups: Set<String> = optionalToolGroups()
     ): String = buildString {
-        if (enableThinking && !activeModel.manualToolCalls) {
+        if (enableThinking) {
             append("<|think|> ")
         }
         val cleanName = name.ifBlank { "Fossistant" }
@@ -1104,9 +1069,7 @@ class GemmaLiteRtEngine(
                 }
                 if (!effectiveForceCpu) {
                     add(BackendAttempt("GPU + CPU Vision", "GPU + Vision", Backend.GPU(), Backend.CPU(cpuThreads()), true))
-                    if (!activeModel.cpuVisionOnly) {
-                        add(BackendAttempt("GPU + GPU Vision", "GPU + Vision", Backend.GPU(), Backend.GPU(), true))
-                    }
+                    add(BackendAttempt("GPU + GPU Vision", "GPU + Vision", Backend.GPU(), Backend.GPU(), true))
                 }
                 add(BackendAttempt("CPU 4-T + Vision", "CPU 4-T + Vision", Backend.CPU(cpuThreads()), Backend.CPU(cpuThreads()), true))
             } else {
@@ -1280,12 +1243,7 @@ class GemmaLiteRtEngine(
         // The user's temperature (0.7 by default) with reasoning on as well. At Google's general 1.0, the 4-bit E2B
         // sometimes picked an unlikely first word and answered in another language ("好的 …" to an English question)
         // or garbled names and numbers from search results.
-        val manualTools = activeModel.manualToolCalls
-        val sampler = if (manualTools) {
-            lfm3Sampler(enableThinking)
-        } else {
-            SamplerConfig(topK = 64, topP = 0.95, temperature = generationTemperature.toDouble())
-        }
+        val sampler = SamplerConfig(topK = 64, topP = 0.95, temperature = generationTemperature.toDouble())
         // While locked, whoever holds the phone must not be able to ask about earlier conversations.
         val historyChars = if (locked) 0 else (activeMaxTokens * HISTORY_CONTEXT_FRACTION * 3 * historyFraction).toInt()
         val initialMessages = buildHistoryMessages(historyChars)
@@ -1295,17 +1253,14 @@ class GemmaLiteRtEngine(
         }
 
         val toolGroups = optionalToolGroups()
-        fun create(withTools: Boolean): Conversation = activeEngine.also { applyToolCallConstraint(withTools && !manualTools) }.createConversation(
+        fun create(withTools: Boolean): Conversation = activeEngine.also { applyToolCallConstraint(withTools) }.createConversation(
             ConversationConfig(
                 systemInstruction = com.google.ai.edge.litertlm.Contents.of(
-                    Content.Text(
-                        buildSystemPromptText(enableThinking = enableThinking, withTools = withTools, earlierTopics = earlierTopics, toolGroups = toolGroups) +
-                            if (withTools && manualTools) lfm3ToolsBlock() else ""
-                    )
+                    Content.Text(buildSystemPromptText(enableThinking = enableThinking, withTools = withTools, earlierTopics = earlierTopics, toolGroups = toolGroups))
                 ),
                 initialMessages = initialMessages,
-                tools = if (withTools && !manualTools) toolProviders(toolGroups) else emptyList(),
-                automaticToolCalling = withTools && !manualTools,
+                tools = if (withTools) toolProviders(toolGroups) else emptyList(),
+                automaticToolCalling = withTools,
                 samplerConfig = sampler,
                 thinkingConfig = com.google.ai.edge.litertlm.ThinkingConfig(enableThinking = enableThinking),
                 prefillPrefaceOnInit = true,
@@ -1427,9 +1382,15 @@ class GemmaLiteRtEngine(
             try {
                 val initialized = ensureInitializedLocked(enableThinking = false, hasVisionAttachments = false, forceCpuOnly = false, onStatus = {})
                 if (!initialized) return@withLock null
-                kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
-                    completeOnceLiteRtLocked(instructions, input, withTools)
-                }?.let { cleanSpecialTokens(it).trim() }?.takeIf { it.isNotEmpty() }
+                val answer = kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+                    completeOnceLiteRtLocked(instructions, input, withTools).orEmpty()
+                }
+                lastEngineError = if (answer == null) "it took longer than ${timeoutMs / 1000} seconds." else null
+                answer?.let { cleanSpecialTokens(it).trim() }?.takeIf { it.isNotEmpty() }
+                    // A tool did the job but the model wrote nothing after it: say what the tool said.
+                    ?: synchronized(toolActivityLock) { turnToolResults.lastOrNull { it.success }?.summary?.takeIf { it.isNotBlank() } }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 org.fossistant.assistant.util.AppLogger.w("GemmaLiteRtEngine", "One-off request failed: ${t.message}", t)
                 null
@@ -1446,30 +1407,23 @@ class GemmaLiteRtEngine(
     private suspend fun completeOnceLiteRtLocked(instructions: String, input: String, withTools: Boolean): String? {
         val activeEngine = engine ?: return null
         val useTools = withTools && !toolsUnsupported
-        val manualTools = activeModel.manualToolCalls
         safeCloseConversationLocked()
         try {
-            applyToolCallConstraint(useTools && !manualTools)
+            applyToolCallConstraint(useTools)
             val temp = activeEngine.createConversation(
                 ConversationConfig(
-                    systemInstruction = com.google.ai.edge.litertlm.Contents.of(
-                        Content.Text(if (useTools && manualTools) instructions + lfm3ToolsBlock() else instructions)
-                    ),
+                    systemInstruction = com.google.ai.edge.litertlm.Contents.of(Content.Text(instructions)),
                     initialMessages = emptyList(),
-                    tools = if (useTools && !manualTools) toolProviders(optionalToolGroups()) else emptyList(),
-                    automaticToolCalling = useTools && !manualTools,
-                    samplerConfig = if (manualTools) lfm3Sampler(false) else SamplerConfig(topK = 40, topP = 0.9, temperature = 0.4),
+                    tools = if (useTools) toolProviders(optionalToolGroups()) else emptyList(),
+                    automaticToolCalling = useTools,
+                    samplerConfig = SamplerConfig(topK = 40, topP = 0.9, temperature = 0.4),
                     thinkingConfig = com.google.ai.edge.litertlm.ThinkingConfig(enableThinking = false),
                     prefillPrefaceOnInit = true,
                     enableSpeculativeDecoding = useSpeculativeDecoding
                 )
             )
             try {
-                return if (manualTools) {
-                    completeOnceLfm3(temp, input, useTools)
-                } else {
-                    splitGemmaReasoningAndAnswer(streamedText(temp, Message.user(input)), false).visibleAnswer
-                }
+                return splitGemmaReasoningAndAnswer(streamedText(temp, Message.user(input)), false).visibleAnswer
             } finally {
                 runCatching { temp.close() }
             }
@@ -1489,24 +1443,6 @@ class GemmaLiteRtEngine(
             if (chunk.toolCalls.isEmpty()) raw.append(chunk.toString())
         }
         return raw.toString()
-    }
-
-    /** A one-off LFM3 request: runs the tool calls it writes until it answers in words. */
-    private suspend fun completeOnceLfm3(conversation: Conversation, input: String, useTools: Boolean): String {
-        var message = Message.user(input)
-        var round = 0
-        while (true) {
-            val text = streamedText(conversation, message)
-            val calls = if (useTools && round < LFM3_MAX_TOOL_ROUNDS) Lfm3ChatFormat.parseToolCalls(text) else emptyList()
-            if (calls.isEmpty()) {
-                return Lfm3ChatFormat.visibleText(text)
-                    .ifBlank { toolActivitySnapshot().lastOrNull { !it.isPending }?.summary.orEmpty() }
-            }
-            val results = runLfm3ToolCalls(calls)
-            round++
-            instantAnswerOrNull()?.let { return it }
-            message = lfm3ToolMessage(results)
-        }
     }
 
     private fun recordTurn(userText: String, assistantText: String) {
@@ -1793,59 +1729,6 @@ class GemmaLiteRtEngine(
     }
 
     /**
-     * LFM3 wants a low temperature (Liquid AI recommends 0.1, top-k 50), so the user's setting is scaled down:
-     * the default 0.7 gives 0.14, or 0.28 with reasoning.
-     */
-    private fun lfm3Sampler(enableThinking: Boolean): SamplerConfig = SamplerConfig(
-        topK = 50,
-        topP = 0.95,
-        temperature = generationTemperature * (if (enableThinking) 0.4 else 0.2)
-    )
-
-    /**
-     * LFM3's everyday tools and `search_tools` as text, plus how to call them. The other tools' schemas come as
-     * `<additional_tools>` when LFM3 asks `search_tools` for them.
-     */
-    internal fun lfm3ToolsBlock(): String =
-        "\n\n<tools>\n" +
-            (lfm3Catalog.functionLinesFor(LFM3_CORE_TOOLS) + LFM3_SEARCH_TOOLS_SCHEMA).joinToString("\n") +
-            "\n</tools>\n" + LFM3_CALL_FORMAT
-
-    /** Runs one tool call LFM3 wrote; `search_tools` returns the schemas of matching tools that work on this phone. */
-    internal fun executeLfm3ToolCall(call: Lfm3ChatFormat.ToolCall, groups: Set<String> = optionalToolGroups()): String {
-        val unavailable = OPTIONAL_GROUP_TOOLS.filterKeys { it !in groups }.values.flatten().toSet()
-        if (call.name.equals(LFM3_SEARCH_TOOLS_NAME, ignoreCase = true)) {
-            val deferred = lfm3Catalog.toolNames - LFM3_CORE_TOOLS - unavailable
-            val query = call.arguments["query"] ?: call.arguments.values.firstOrNull().orEmpty()
-            return "<additional_tools>\n${lfm3Catalog.searchDeferredTools(query, deferred, limit = 6).joinToString("\n")}\n</additional_tools>"
-        }
-        return lfm3Catalog.invoke(call.name, call.arguments)
-    }
-
-    /** Lists LFM3's calls for the tool chips (not `search_tools`, which only looks up schemas). */
-    private fun recordLfm3ToolRequests(calls: List<Lfm3ChatFormat.ToolCall>) = synchronized(toolActivityLock) {
-        calls.filter { !it.name.equals(LFM3_SEARCH_TOOLS_NAME, ignoreCase = true) }
-            .forEach { turnToolRequests.add(it.name to toolCallDetail(it.arguments)) }
-    }
-
-    private suspend fun runLfm3ToolCalls(calls: List<Lfm3ChatFormat.ToolCall>, alreadyRecorded: Boolean = false): List<String> {
-        if (!alreadyRecorded) recordLfm3ToolRequests(calls)
-        val groups = optionalToolGroups()
-        return calls.map { call ->
-            val finishedBefore = synchronized(toolActivityLock) { turnToolResults.size }
-            withContext(ioDispatcher) { executeLfm3ToolCall(call, groups) }.also {
-                if (!call.name.equals(LFM3_SEARCH_TOOLS_NAME, ignoreCase = true)) forgetCallThatNeverRan(finishedBefore)
-            }
-        }
-    }
-
-    /** Runs [calls] as an LFM3 turn does and returns the chips the chat would show. */
-    internal suspend fun runLfm3ToolCallsForTest(calls: List<Lfm3ChatFormat.ToolCall>): List<ToolExecutionResult> {
-        runLfm3ToolCalls(calls)
-        return toolActivitySnapshot()
-    }
-
-    /**
      * A made-up tool name or an unreadable input never reaches a tool, so no result comes. Requests and results are
      * matched by position: without this its chip would stay "running" and the later chips would show wrong names.
      */
@@ -1859,270 +1742,6 @@ class GemmaLiteRtEngine(
         stallFallbackToCpu = true
         org.fossistant.assistant.util.AppLogger.w("GemmaLiteRtEngine", "Accelerator hung twice in a row: using the CPU backend from now on")
     }
-
-    /** Loads the model afresh (with the recent chat replayed) after an answer went wrong. */
-    private fun reloadEngineLocked(enableThinking: Boolean, hasVision: Boolean) {
-        closeEngineLocked()
-        ensureInitializedLocked(enableThinking = enableThinking, hasVisionAttachments = hasVision)
-    }
-
-    /** Builds a user message preserving any non-text attachments (images) plus a text suffix. */
-    private fun lfm3UserFallbackMessage(contents: List<Content>, results: List<String>): Message {
-        val toolResponseText = "<tool_response>\n${results.joinToString("\n")}\n</tool_response>"
-        var replacedText = false
-        val updated = contents.map { item ->
-            if (item is Content.Text) {
-                replacedText = true
-                Content.Text("${item.text}\n\n$toolResponseText")
-            } else {
-                item
-            }
-        }.let { list ->
-            if (replacedText) list else list + Content.Text(toolResponseText)
-        }
-        return Message.user(com.google.ai.edge.litertlm.Contents.of(updated))
-    }
-
-    private fun lfm3ToolMessage(results: List<String>): Message {
-        val text = results.joinToString("\n")
-        return if (lfm3ToolRoleWorks) {
-            Message.tool(com.google.ai.edge.litertlm.Contents.of(listOf(Content.Text(text))))
-        } else {
-            Message.user("<tool_response>\n$text\n</tool_response>")
-        }
-    }
-
-    /**
-     * One LFM3 turn. LiteRT only streams LFM3's text (there is no tool-call parser for its bundle), so this loop
-     * reads `<think>` reasoning and `<tool_call>` blocks from it, runs the tools via [runLfm3ToolCalls]
-     * (`search_tools` returns more schemas), and finishes immediately when an action tool supplies an instant reply.
-     */
-    private suspend fun FlowCollector<GemmaStreamUpdate>.runLfm3Turn(
-        contents: List<Content>,
-        historyPrompt: String,
-        enableThinking: Boolean,
-        hasVision: Boolean
-    ): Boolean {
-        val extraContext: Map<String, Any> = mapOf("enable_thinking" to enableThinking)
-        var message = Message.user(com.google.ai.edge.litertlm.Contents.of(contents))
-        var lastToolResults: List<String> = emptyList()
-        var retriedStaleCancel = false
-        var retriedToolRole = false
-        var round = 0
-        while (true) {
-            val conv = conversation ?: return turnAnswered
-            val raw = StringBuilder()
-            val thought = StringBuilder()
-            val startMs = nowMs()
-            var firstTokenMs = 0L
-            var tokenCount = 0
-            val lastProgressMs = java.util.concurrent.atomic.AtomicLong(startMs)
-            val gotToken = java.util.concurrent.atomic.AtomicBoolean(false)
-            var degenerate = false
-            var completed = false
-            _speedStatus.value = "Prefilling..."
-            try {
-                coroutineScope {
-                    val watchdog = launch {
-                        while (true) {
-                            delay(1_000)
-                            val idleMs = nowMs() - lastProgressMs.get()
-                            val stalled = idleMs > if (gotToken.get()) TOKEN_GAP_TIMEOUT_MS else FIRST_TOKEN_TIMEOUT_MS
-                            if (stalled) {
-                                synchronized(conversationLock) { runCatching { conv.cancelProcess() } }
-                                throw GenerationStalledException(idleMs, !gotToken.get())
-                            }
-                        }
-                    }
-                    try {
-                        conv.sendMessageStream(
-                            message,
-                            extraContext,
-                            thinkingConfig = com.google.ai.edge.litertlm.ThinkingConfig(enableThinking = enableThinking)
-                        ).collect { chunk ->
-                            val now = nowMs()
-                            lastProgressMs.set(now)
-                            gotToken.set(true)
-                            val piece = chunk.toString()
-                            val thoughtDelta = chunk.channels["thought"].orEmpty()
-                            raw.append(piece)
-                            thought.append(thoughtDelta)
-                            if (isDegenerate(raw)) {
-                                degenerate = true
-                                synchronized(conversationLock) { runCatching { conv.cancelProcess() } }
-                                return@collect
-                            }
-                            if (firstTokenMs == 0L) firstTokenMs = (now - startMs).coerceAtLeast(1L)
-                            tokenCount += ((piece.length + thoughtDelta.length) / 4).coerceAtLeast(1)
-                            val decodeSec = (now - startMs - firstTokenMs).coerceAtLeast(25L) / 1000f
-                            val tokPerSec = (tokenCount / decodeSec).coerceIn(1f, 180f)
-                            _currentTokPerSec.value = tokPerSec
-                            _speedStatus.value = "${"%.1f".format(tokPerSec)} tok/s • TTFT ${firstTokenMs}ms"
-                            val parsed = Lfm3ChatFormat.parseStream(raw.toString(), thought.toString(), enableThinking)
-                            val stillThinking = parsed.isStillThinking
-                            emit(
-                                GemmaStreamUpdate(
-                                    accumulatedText = if (stillThinking && parsed.visibleAnswer.isEmpty()) "Thinking..." else parsed.visibleAnswer,
-                                    deltaText = piece,
-                                    toolExecutions = toolActivitySnapshot(),
-                                    decodeSpeedTokPerSec = tokPerSec,
-                                    isDone = false,
-                                    isReasoningPhase = stillThinking,
-                                    reasoningTrace = parsed.reasoningTrace
-                                )
-                            )
-                        }
-                        completed = true
-                    } finally {
-                        watchdog.cancel()
-                    }
-                }
-            } catch (e: Throwable) {
-                val askedToStop = !(kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive ?: true)
-                if (e is kotlinx.coroutines.CancellationException && askedToStop) throw e
-                if (e is GenerationStalledException) {
-                    consecutiveStalls++
-                    lastEngineError = "${activeModel.displayName} stopped responding (no output for ${e.idleMs / 1000}s). The model was restarted, please ask again."
-                    org.fossistant.assistant.util.AppLogger.e("GemmaLiteRtEngine", lastEngineError!!)
-                    fallBackToCpuAfterStalls()
-                    closeEngineLocked()
-                    _memoryStatus.value = "Standby (${activeModel.ramBadge})"
-                    return false
-                }
-                if (degenerate && !retriedStaleCancel) {
-                    org.fossistant.assistant.util.AppLogger.w("GemmaLiteRtEngine", "LFM3 hit a repetition loop; retrying on a clean engine/conversation")
-                    retriedStaleCancel = true
-                    reloadEngineLocked(enableThinking, hasVision)
-                    if (round > 0) message = lfm3UserFallbackMessage(contents, lastToolResults)
-                    continue
-                }
-                if (round > 0 && raw.isEmpty() && lfm3ToolRoleWorks && !retriedToolRole) {
-                    // LiteRT may not take a tool-role turn for this bundle: retry with tool outputs inside user turn while preserving images.
-                    org.fossistant.assistant.util.AppLogger.w("GemmaLiteRtEngine", "LFM3 tool turn rejected (${e.message}); sending results in user turn")
-                    lfm3ToolRoleWorks = false
-                    retriedToolRole = true
-                    message = lfm3UserFallbackMessage(contents, lastToolResults)
-                    reloadEngineLocked(enableThinking, hasVision)
-                    continue
-                }
-                if (round == 0 && raw.isEmpty() && !retriedStaleCancel) {
-                    org.fossistant.assistant.util.AppLogger.w("GemmaLiteRtEngine", "LFM3 failed before answering (${e::class.simpleName}: ${e.message}); retrying cleanly")
-                    retriedStaleCancel = true
-                    reloadEngineLocked(enableThinking, hasVision)
-                    continue
-                }
-                lastEngineError = "${activeModel.displayName} stream error (${e::class.simpleName}): ${e.message}"
-                org.fossistant.assistant.util.AppLogger.w("GemmaLiteRtEngine", lastEngineError!!, e)
-                return turnAnswered
-            } finally {
-                if (!completed) {
-                    withContext(NonCancellable) {
-                        synchronized(conversationLock) { runCatching { conv.cancelProcess() } }
-                        delay(250)
-                    }
-                }
-            }
-
-            if (degenerate) {
-                if (!retriedStaleCancel) {
-                    org.fossistant.assistant.util.AppLogger.w("GemmaLiteRtEngine", "LFM3 repetition detected; retrying on a clean engine/conversation")
-                    retriedStaleCancel = true
-                    reloadEngineLocked(enableThinking, hasVision)
-                    if (round > 0) message = lfm3UserFallbackMessage(contents, lastToolResults)
-                    continue
-                }
-                lastEngineError = "${activeModel.displayName} repeated tokens and was stopped."
-                closeEngineLocked()
-                return false
-            }
-
-            val text = raw.toString()
-            val finalParsed = Lfm3ChatFormat.parseStream(text, thought.toString(), enableThinking)
-            val calls = Lfm3ChatFormat.parseToolCalls(text)
-            if (calls.isEmpty() || round >= LFM3_MAX_TOOL_ROUNDS) {
-                val worded = withoutVoiceTag(cleanSpecialTokens(finalParsed.visibleAnswer))
-                    .ifBlank { toolActivitySnapshot().lastOrNull { !it.isPending }?.summary.orEmpty() }
-                // Reasoning on, but it answered directly or never closed its reasoning: show what it wrote.
-                val answer = worded.ifBlank { cleanSpecialTokens(finalParsed.reasoningTrace.orEmpty()).takeIf { calls.isEmpty() }.orEmpty() }
-                if (answer.isBlank()) {
-                    if (round == 0 && finalParsed.reasoningTrace.isNullOrBlank() && !retriedStaleCancel) {
-                        org.fossistant.assistant.util.AppLogger.w("GemmaLiteRtEngine", "LFM3 empty answer after ${nowMs() - startMs}ms (stale cancel): retrying cleanly")
-                        retriedStaleCancel = true
-                        reloadEngineLocked(enableThinking, hasVision)
-                        continue
-                    }
-                    lastEngineError = "${activeModel.displayName} returned an empty answer."
-                    org.fossistant.assistant.util.AppLogger.w("GemmaLiteRtEngine", "$lastEngineError (raw: ${org.fossistant.assistant.util.AppLogger.userText(text, 120)})")
-                    return false
-                }
-                emit(
-                    GemmaStreamUpdate(
-                        accumulatedText = answer,
-                        deltaText = "",
-                        toolExecutions = toolActivitySnapshot(),
-                        decodeSpeedTokPerSec = _currentTokPerSec.value,
-                        isDone = true,
-                        isReasoningPhase = false,
-                        reasoningTrace = finalParsed.reasoningTrace.takeIf { worded.isNotBlank() }
-                    )
-                )
-                recordTurn(historyPrompt, answer)
-                consecutiveStalls = 0
-                lastEngineError = null
-                val contextTokens = runCatching { conv.getTokenCount() }.getOrDefault(-1)
-                if (contextTokens >= 0) _contextUsage.value = contextTokens to activeMaxTokens
-                org.fossistant.assistant.util.AppLogger.i(
-                    "GemmaLiteRtEngine",
-                    "LFM3 finished: ${answer.length} chars after $round tool round(s), TTFT ${firstTokenMs}ms, ~${"%.1f".format(_currentTokPerSec.value)} tok/s, context $contextTokens/$activeMaxTokens tokens"
-                )
-                logLiteRtBenchmark(conv)
-                return true
-            }
-
-            // A tool round: record non-internal calls for chips, run them, then reply immediately if all actions did.
-            recordLfm3ToolRequests(calls)
-            org.fossistant.assistant.util.AppLogger.i("GemmaLiteRtEngine", "LFM3 called tools: ${calls.joinToString { it.name }}")
-            emit(
-                GemmaStreamUpdate(
-                    accumulatedText = Lfm3ChatFormat.visibleText(text, enableThinking),
-                    deltaText = "",
-                    toolExecutions = toolActivitySnapshot(),
-                    decodeSpeedTokPerSec = _currentTokPerSec.value,
-                    isDone = false,
-                    isReasoningPhase = false,
-                    reasoningTrace = finalParsed.reasoningTrace
-                )
-            )
-            val results = runLfm3ToolCalls(calls, alreadyRecorded = true)
-            lastToolResults = results
-            round++
-            val allowInstant = !(looksCompoundRequest(historyPrompt) && synchronized(toolActivityLock) { turnToolRequests.size < 2 })
-            if (allowInstant) {
-                instantAnswerOrNull()?.let { answer ->
-                    turnAnswered = true
-                    emit(
-                        GemmaStreamUpdate(
-                            accumulatedText = answer,
-                            deltaText = "",
-                            toolExecutions = toolActivitySnapshot(),
-                            decodeSpeedTokPerSec = _currentTokPerSec.value,
-                            isDone = true,
-                            isReasoningPhase = false,
-                            reasoningTrace = finalParsed.reasoningTrace
-                        )
-                    )
-                    recordTurn(historyPrompt, answer)
-                    consecutiveStalls = 0
-                    lastEngineError = null
-                    pendingConversationRecreate = true
-                    org.fossistant.assistant.util.AppLogger.i("GemmaLiteRtEngine", "LFM3 answered immediately with the actions' own reply (no hidden second pass)")
-                    return true
-                }
-            }
-            message = lfm3ToolMessage(results)
-        }
-    }
-
 
     /**
      * Streams tokens from the active model, holding [engineMutex] across the entire native
@@ -2344,11 +1963,7 @@ class GemmaLiteRtEngine(
                     // The hidden pass was cut off: LiteRT keeps that cancel, so the conversation is rebuilt right
                     // away (while the reply is shown or spoken) instead of failing the user's next prompt.
                     var rebuildAfterCut = false
-                    if (initialized && activeModel.manualToolCalls && conversation != null) {
-                        nativeSucceeded = runLfm3Turn(contentsList, historyPrompt, enableThinking, hasVision)
-                        if (pendingConversationRecreate) shouldWarmupConversation = true
-                    }
-                    while (initialized && !activeModel.manualToolCalls) {
+                    while (initialized) {
                         val activeConv = conversation ?: break
                         var tokenCount = 0
                         var firstTokenMs = 0L
@@ -2644,7 +2259,7 @@ class GemmaLiteRtEngine(
                                     forgetCallThatNeverRan(finishedBefore)
                                     call to result
                                 }
-                                if (recoveredCalls.any { it.name in TOOLS_NEEDING_ANSWER } && !retriedAfterError) {
+                                if (recoveredCalls.any { it.name in TOOLS_NEEDING_ANSWER } && !retriedAfterError && instantAnswerOrNull() == null) {
                                     // Let Gemma word the result: same question again, with the result attached.
                                     val resultText = results.joinToString("\n") { (call, result) -> "(Result of ${call.name}: ${result.take(1500)})" }
                                     contentsList[contentsList.lastIndex] =
@@ -2978,7 +2593,7 @@ class GemmaLiteRtEngine(
         if (lower in listOf("what can you do", "help", "what are your capabilities", "who are you", "what are you", "what can you help with")) {
             return """I am $cleanName, your private on-device assistant. Here is what I can do for you:
 \u2022 Open any installed app or system setting
-\u2022 Set alarms, timers, and manage stopwatches
+\u2022 Set alarms, timers and reminders, and manage stopwatches
 \u2022 Check the current time, date, and local weather
 \u2022 Play music, control media, and cast audiobooks
 \u2022 Make phone calls and send text messages
@@ -3075,7 +2690,7 @@ class GemmaLiteRtEngine(
     }
 
     /**
-     * Switches the active language model (Gemma 4 E2B or LFM3-VL) and keeps the chat so far.
+     * Loads [newModel] as the active language model and keeps the chat so far.
      * Locks [engineMutex], safely cancels and closes any active conversation and engine,
      * updates [activeModel], and initializes the new engine.
      * Models remain saved in storage so switching is immediate.

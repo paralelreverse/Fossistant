@@ -88,6 +88,7 @@ class VoiceWakeWordService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        FossistantApp.instance?.requestWarmUp()
         createNotificationChannel()
     }
 
@@ -187,6 +188,8 @@ class VoiceWakeWordService : Service() {
                         !shouldYieldMicrophone()
                     ) {
                         val read = activeRecord.read(shortBuf, 0, shortBuf.size)
+                        // The microphone is gone: leave this loop (it would spin) and open it again after a pause.
+                        if (read < 0) throw IllegalStateException("AudioRecord.read failed ($read)")
                         if (read > 0) {
                             var sumSquares = 0.0
                             for (i in 0 until read) {

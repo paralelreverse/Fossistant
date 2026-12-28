@@ -60,8 +60,8 @@ object StorageManager {
         val items = listOf(
             StorageItem(
                 id = "llm",
-                title = "AI Models",
-                subtitle = "In use: ${FossistantApp.primaryModelChoice.displayName}. Manage them in Settings > AI Model",
+                title = "AI Model (${FossistantApp.primaryModelChoice.displayName})",
+                subtitle = "On-device language model weights",
                 bytes = llmBytes,
                 canDelete = false
             ),

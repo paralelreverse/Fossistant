@@ -4,6 +4,7 @@ import org.fossistant.assistant.engine.GemmaLiteRtEngine
 import org.fossistant.assistant.features.DeepResearch
 import org.fossistant.assistant.tools.DeviceAndWebToolExecutor
 import org.fossistant.assistant.tools.DeviceAndWebToolExecutor.WebHit
+import org.fossistant.assistant.util.AppUpdater
 import org.fossistant.assistant.util.UpdateChecker
 import org.fossistant.assistant.util.UpdateChecker.ReleaseAsset
 import org.junit.Assert.assertEquals
@@ -179,5 +180,49 @@ class VoiceSearchAndUpdateTest {
         assertEquals(slim, UpdateChecker.pickApk(listOf(notes, full, slim)))
         assertEquals(full, UpdateChecker.pickApk(listOf(notes, full)))
         assertNull(UpdateChecker.pickApk(listOf(notes, elsewhere)))
+    }
+
+    @Test
+    fun checkingForUpdatesByHandSaysWhatItFound() {
+        val release = UpdateChecker.Release("v1.3.0", ReleaseAsset("Fossistant-1.3.0-slim.apk", "https://github.com/x/y.apk", 175L * 1024 * 1024))
+        val found = UpdateChecker.resultFor(release, "1.2.0-slim")
+        assertEquals("Fossistant 1.3.0 is available", found.title)
+        assertTrue(found.message, "(175 MB)" in found.message)
+        assertEquals(UpdateChecker.Result.UpToDate, UpdateChecker.resultFor(release, "1.3.0"))
+        assertEquals(UpdateChecker.Result.UpToDate, UpdateChecker.resultFor(null, "1.2.0")) // nothing published
+    }
+
+    @Test
+    fun onlyAGenuineNewerFossistantIsInstalled() {
+        val hash = "6ff39044d4cf63dd57c427eef4f84cf328ed618113ba527891bcc70fcda31c2b"
+        assertEquals(hash, UpdateChecker.sha256Of("sha256:$hash"))
+        assertEquals(hash, UpdateChecker.sha256Of("sha256:${hash.uppercase()}"))
+        listOf("", "null", hash, "sha512:$hash", "sha256:abc").forEach { assertNull(it, UpdateChecker.sha256Of(it)) }
+
+        assertNull(AppUpdater.packageProblem(isFossistant = true, newCode = 5, installedCode = 4, sameKey = true))
+        listOf(
+            AppUpdater.packageProblem(isFossistant = false, newCode = 5, installedCode = 4, sameKey = true),
+            AppUpdater.packageProblem(isFossistant = true, newCode = 5, installedCode = 4, sameKey = false)
+        ).forEach { assertTrue(it, "isn't a genuine Fossistant update" in it!!) }
+        assertTrue("isn't newer" in AppUpdater.packageProblem(isFossistant = true, newCode = 4, installedCode = 4, sameKey = true)!!)
+    }
+
+    @Test
+    fun noDailyCheckWhileSwitchedOffOrBeforeTheSetup() {
+        val app = FossistantApp
+        val before = app.updateChecksEnabled to app.isOnboardingCompleted
+        try {
+            for ((enabled, setUp) in listOf(false to true, true to false, false to false)) {
+                app.updateChecksEnabled = enabled
+                app.isOnboardingCompleted = setUp
+                assertFalse(UpdateChecker.isAllowed())
+            }
+            app.updateChecksEnabled = true
+            app.isOnboardingCompleted = true
+            assertTrue(UpdateChecker.isAllowed())
+        } finally {
+            app.updateChecksEnabled = before.first
+            app.isOnboardingCompleted = before.second
+        }
     }
 }

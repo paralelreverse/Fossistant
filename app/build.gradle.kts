@@ -53,20 +53,17 @@ android {
         applicationId = "org.fossistant.assistant"
         minSdk = 29 // Android 10+ for modern VoiceInteractionService, MediaCodec, & 64-bit mmap
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 5
+        versionName = "1.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        // Where the app downloads its language models: Gemma 4 E2B (slim only; full bundles it) and LFM3-VL.
-        // Always a fixed revision, because files on `main` get replaced. Override with -PgemmaModelUrl=... or
-        // -Plfm3ModelUrl=...; downloads are still checked against the size and SHA-256 in PrimaryLlmModel.
+        // Where the slim app downloads Gemma 4 E2B (full bundles it). Always a fixed revision, because files on `main`
+        // get replaced. Override with -PgemmaModelUrl=...; the download is still checked against the size and
+        // SHA-256 in PrimaryLlmModel.
         val gemmaUrl = (project.findProperty("gemmaModelUrl") as String?)
             ?: "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/ee5aff3ceb300961612fa38b314dd4ff8dfabea0/gemma-4-E2B-it.litertlm"
         buildConfigField("String", "GEMMA_MODEL_URL", "\"$gemmaUrl\"")
-        val lfm3Url = (project.findProperty("lfm3ModelUrl") as String?)
-            ?: "https://huggingface.co/Kavic/LFM3-VL-2B-litertlm/resolve/ad838a8cd776d597dfb07ffb4b94d2658447b0f8/LFM3-VL-2B_int4_32k.litertlm"
-        buildConfigField("String", "LFM3_MODEL_URL", "\"$lfm3Url\"")
 
         ndk {
             // Package arm64-v8a only so x86_64 devices don't select an incomplete ABI missing whisper/sd libs
@@ -172,7 +169,7 @@ tasks.withType<Test>().configureEach {
 }
 
 dependencies {
-    // Google LiteRT-LM 0.21.0 (on-device runtime for Gemma 4 E2B and LFM3-VL)
+    // Google LiteRT-LM 0.21.0 (on-device runtime for Gemma 4 E2B)
     implementation("com.google.ai.edge.litertlm:litertlm-android:0.21.0")
 
     // Core Android & Coroutines

@@ -67,6 +67,7 @@ class FossistantVoiceInteractionService : VoiceInteractionService() {
     override fun onReady() {
         super.onReady()
         activeService = this
+        FossistantApp.instance?.requestWarmUp()
         VoiceWakeWordService.startIfEnabled(this)
     }
 
@@ -151,6 +152,8 @@ class FossistantVoiceInteractionSession(context: Context) :
 
     override fun onPrepareShow(args: Bundle?, showFlags: Int) {
         super.onPrepareShow(args, showFlags)
+        // No Activity opens here, so nothing else would reload a model that was unloaded in the meantime.
+        FossistantApp.instance?.prepareForUse()
         // Render our Compose overlay directly in VoiceInteractionSession's privileged TYPE_VOICE_INTERACTION window.
         setUiEnabled(true)
     }
@@ -345,7 +348,7 @@ class FossistantVoiceInteractionSession(context: Context) :
                 "Screen sharing needs the Fossistant accessibility service. Enable it in Android Settings > Accessibility."
             )
             !FossistantApp.primaryModelChoice.supportsVision -> viewModel.reportError(
-                "${FossistantApp.primaryModelChoice.displayName} can't see images. Pick another model in Settings > AI Model to share your screen."
+                "${FossistantApp.primaryModelChoice.displayName} can't see images, so it can't look at your screen."
             )
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ->
                 launchOverlayActivityForPermission()

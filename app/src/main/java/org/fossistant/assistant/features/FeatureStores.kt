@@ -8,6 +8,7 @@ import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -31,7 +32,6 @@ class JsonListStore<T>(
     private val listSerializer = ListSerializer(serializer)
     private val writer = sharedWriter
     private val diskLoaded = AtomicBoolean(false)
-    private val mutatedBeforeLoad = AtomicBoolean(false)
 
     private val _items = MutableStateFlow(emptyList<T>())
     val items: StateFlow<List<T>> = _items.asStateFlow()
@@ -42,26 +42,19 @@ class JsonListStore<T>(
 
     /** Loads persisted items once from disk (or falls back to [defaults]), safe for `Dispatchers.IO`. */
     fun loadIfNeeded() {
-        if (!diskLoaded.compareAndSet(false, true)) return
-        val initial = load() ?: defaults()
-        _items.update { earlyEdits ->
-            if (!mutatedBeforeLoad.get() || earlyEdits.isEmpty()) {
-                initial
-            } else {
-                val merged = initial.toMutableList()
-                for (edited in earlyEdits) {
-                    val idx = merged.indexOfFirst { idOf(it) == idOf(edited) }
-                    if (idx >= 0) merged[idx] = edited else merged.add(edited)
-                }
-                merged
-            }
+        if (diskLoaded.get()) return
+        // A second caller waits here: going on with a half-loaded list would save it over the full one.
+        synchronized(diskLoaded) {
+            if (diskLoaded.get()) return
+            _items.value = load() ?: defaults()
+            diskLoaded.set(true)
         }
     }
 
     fun get(id: String): T? = _items.value.firstOrNull { idOf(it) == id }
 
     fun upsert(item: T) {
-        if (!diskLoaded.get()) mutatedBeforeLoad.set(true)
+        loadIfNeeded()
         _items.update { current ->
             val index = current.indexOfFirst { idOf(it) == idOf(item) }
             if (index >= 0) current.toMutableList().apply { set(index, item) } else current + item
@@ -69,23 +62,51 @@ class JsonListStore<T>(
         persist()
     }
 
+    /** Changes the item with [id] as it is now and returns it; null (and nothing saved) when it's been deleted. */
+    fun update(id: String, change: (T) -> T): T? {
+        loadIfNeeded()
+        var changed: T? = null
+        _items.update { current ->
+            val index = current.indexOfFirst { idOf(it) == id }
+            if (index < 0) {
+                changed = null
+                current
+            } else {
+                current.toMutableList().apply { set(index, change(get(index)).also { changed = it }) }
+            }
+        }
+        if (changed != null) persist()
+        return changed
+    }
+
     fun delete(id: String) {
-        if (!diskLoaded.get()) mutatedBeforeLoad.set(true)
+        loadIfNeeded()
         _items.update { current -> current.filterNot { idOf(it) == id } }
         persist()
     }
 
-    private fun load(): List<T>? = try {
-        file?.takeIf { it.exists() }?.readText()?.let { json.decodeFromString(listSerializer, it) }
-    } catch (t: Throwable) {
-        org.fossistant.assistant.util.AppLogger.w("JsonListStore", "Could not read ${file?.name}: ${t.message}")
-        null
+    /**
+     * Reads the items one by one, so a single one this version can't read doesn't empty the whole list. The
+     * original file is then kept as `<name>.unreadable`, because the next save replaces it.
+     */
+    private fun load(): List<T>? {
+        val source = file?.takeIf { it.exists() } ?: return null
+        val array = runCatching { json.parseToJsonElement(source.readText()) as? JsonArray }.getOrNull()
+        val readable = array?.mapNotNull { runCatching { json.decodeFromJsonElement(serializer, it) }.getOrNull() }
+        if (array == null || readable == null || readable.size < array.size) {
+            org.fossistant.assistant.util.AppLogger.w(
+                "JsonListStore", "Could not read ${if (readable == null) "" else "all of "}${source.name}"
+            )
+            runCatching { source.copyTo(File(source.parentFile, "${source.name}.unreadable"), overwrite = true) }
+        }
+        return readable
     }
 
     private fun persist() {
         val target = file ?: return
-        val snapshot = _items.value
         writer.execute {
+            // Read here, not before queueing: two threads saving at once could otherwise write the older list last.
+            val snapshot = _items.value
             try {
                 val temp = File(target.parentFile, "${target.name}.tmp")
                 temp.writeText(json.encodeToString(listSerializer, snapshot))
@@ -188,9 +209,9 @@ enum class TaskRepeat(val label: String) {
 
     companion object {
         fun parse(text: String?): TaskRepeat = when (text?.trim()?.lowercase()) {
-            "daily", "every day", "everyday" -> DAILY
-            "weekdays", "workdays" -> WEEKDAYS
-            "hourly", "every hour" -> HOURLY
+            "daily", "every day", "everyday", "each day" -> DAILY
+            "weekdays", "weekday", "every weekday", "workdays", "every workday", "monday to friday" -> WEEKDAYS
+            "hourly", "every hour", "each hour" -> HOURLY
             else -> ONCE
         }
     }
@@ -259,12 +280,49 @@ private val CHECKLIST_LINE_REGEX = Regex("^(\\s*(?:[-*•]\\s+)?\\[)([ xX])(\\]\
 /** Returns true if [line] is a Markdown task checkbox (`- [ ] ...` or `- [x] ...`). */
 internal fun isChecklistLine(line: String): Boolean = CHECKLIST_LINE_REGEX.matches(line)
 
-/** Toggles `- [ ]` <-> `- [x]` on line [lineIndex] of [content]. */
-internal fun toggleNoteChecklistLine(content: String, lineIndex: Int): String {
-    val lines = content.replace("\r\n", "\n").split('\n').toMutableList()
-    if (lineIndex !in lines.indices) return content
-    val match = CHECKLIST_LINE_REGEX.matchEntire(lines[lineIndex]) ?: return content
-    val nextMark = if (match.groupValues[2].equals("x", ignoreCase = true)) " " else "x"
-    lines[lineIndex] = "${match.groupValues[1]}$nextMark${match.groupValues[3]}"
-    return lines.joinToString("\n")
+/** What a new, still empty checklist holds. */
+internal const val EMPTY_CHECKLIST = "- [ ] "
+
+/** One checklist line of a note. [line] is where it stands in the saved note, -1 when it's new. */
+internal data class ChecklistItem(val text: String, val checked: Boolean = false, val line: Int = -1, val prefix: String = "- ") {
+    fun toLine() = "$prefix[${if (checked) "x" else " "}] ${text.trim()}"
 }
+
+private fun noteLines(content: String) = content.replace("\r\n", "\n").split('\n')
+
+/** The checklist in [content], without items that were left empty. */
+internal fun checklistItemsOf(content: String): List<ChecklistItem> = noteLines(content).mapIndexedNotNull { index, line ->
+    val match = CHECKLIST_LINE_REGEX.matchEntire(line) ?: return@mapIndexedNotNull null
+    val text = match.groupValues[3].drop(1).trim()
+    if (text.isEmpty()) null
+    else ChecklistItem(text, !match.groupValues[2].isBlank(), index, match.groupValues[1].dropLast(1))
+}
+
+/** [content] without its checklist. */
+internal fun noteTextOf(content: String): String = noteLines(content).filterNot(::isChecklistLine).joinToString("\n")
+
+/**
+ * The note [original] with its [text] and checklist [items] as edited. Lines stay where they are unless the text
+ * changed; then the checklist goes below it. Items without a text are dropped.
+ */
+internal fun composeNote(original: String, text: String, items: List<ChecklistItem>): String {
+    val kept = items.filter { it.text.isNotBlank() }
+    if (text != noteTextOf(original)) {
+        return (listOf(text.trimEnd()).filter { it.isNotEmpty() } + kept.map { it.toLine() }).joinToString("\n")
+    }
+    val lines = noteLines(original)
+    val lastItem = lines.indexOfLast(::isChecklistLine).let { if (it < 0) lines.lastIndex else it }
+    val result = mutableListOf<String>()
+    lines.forEachIndexed { index, line ->
+        if (isChecklistLine(line)) kept.firstOrNull { it.line == index }?.let { result += it.toLine() } else result += line
+        if (index == lastItem) kept.filter { it.line < 0 }.forEach { result += it.toLine() }
+    }
+    return result.joinToString("\n")
+}
+
+/** [content] with ticked and empty boxes instead of "- [x]" and "- [ ]", for lists and sharing. */
+internal fun readableNote(content: String): String = noteLines(content).mapNotNull { line ->
+    val match = CHECKLIST_LINE_REGEX.matchEntire(line) ?: return@mapNotNull line
+    val text = match.groupValues[3].drop(1).trim()
+    if (text.isEmpty()) null else "${if (match.groupValues[2].isBlank()) "☐" else "☑"} $text"
+}.joinToString("\n")

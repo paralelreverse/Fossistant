@@ -56,6 +56,8 @@ import org.fossistant.assistant.model.VisualKind
 
 private data class ToolPresentation(val icon: ImageVector, val doneLabel: String, val runningLabel: String)
 
+private val DATED_TOOLS = setOf("create_calendar_event", "set_reminder", "manage_reminders", "update_list")
+
 private fun presentationFor(toolName: String): ToolPresentation = when (toolName) {
     "search_web" -> ToolPresentation(Icons.Filled.Search, "Searched the web", "Searching the web")
     "read_webpage", "fetch_webpage" -> ToolPresentation(Icons.Filled.Language, "Read web page", "Reading web page")
@@ -64,6 +66,9 @@ private fun presentationFor(toolName: String): ToolPresentation = when (toolName
     "open_app" -> ToolPresentation(Icons.Filled.Apps, "Opened app", "Opening app")
     "set_alarm", "set_media_alarm" -> ToolPresentation(Icons.Filled.Alarm, "Alarm set", "Setting alarm")
     "set_timer", "control_stopwatch" -> ToolPresentation(Icons.Filled.Timer, "Timer", "Starting timer")
+    "set_reminder" -> ToolPresentation(Icons.Filled.Notifications, "Reminder", "Setting reminder")
+    "manage_reminders" -> ToolPresentation(Icons.Filled.Notifications, "Reminders", "Checking reminders")
+    "schedule_task" -> ToolPresentation(Icons.Filled.Schedule, "Scheduled task", "Scheduling task")
     "control_media", "play_music", "media_control", "play_audiobook" -> ToolPresentation(Icons.Filled.MusicNote, "Media", "Starting playback")
     "change_device_setting", "set_flashlight", "set_volume", "toggle_setting" -> ToolPresentation(Icons.Filled.Tune, "Device setting", "Changing setting")
     "navigate_to", "driving_mode_action" -> ToolPresentation(Icons.Filled.Navigation, "Navigation", "Starting navigation")
@@ -72,6 +77,9 @@ private fun presentationFor(toolName: String): ToolPresentation = when (toolName
     "get_daily_briefing" -> ToolPresentation(Icons.Filled.WbSunny, "Daily briefing", "Preparing your briefing")
     "smart_home", "home_assistant" -> ToolPresentation(Icons.Filled.Home, "Smart home", "Talking to Home Assistant")
     "create_note" -> ToolPresentation(Icons.Filled.EditNote, "Note saved", "Saving note")
+    "append_note" -> ToolPresentation(Icons.Filled.EditNote, "Added to note", "Updating note")
+    "update_list" -> ToolPresentation(Icons.Filled.EditNote, "List", "Updating list")
+    "read_notes" -> ToolPresentation(Icons.Filled.EditNote, "Notes", "Reading notes")
     "read_notifications", "reply_notification" -> ToolPresentation(Icons.Filled.Notifications, "Notifications", "Reading notifications")
     "make_phone_call", "make_call", "make_duo_call" -> ToolPresentation(Icons.Filled.Call, "Phone call", "Preparing call")
     "send_text_message", "send_sms", "send_email_or_media_message" -> ToolPresentation(Icons.Filled.Sms, "Message", "Preparing message")
@@ -95,13 +103,14 @@ fun ToolActivityChips(
     accent: Color,
     modifier: Modifier = Modifier,
     onConfirmTool: () -> Unit = {},
-    onCancelTool: () -> Unit = {}
+    onCancelTool: () -> Unit = {},
+    onUndoTool: (ToolExecutionResult) -> Unit = {}
 ) {
     // A chart or infographic that is drawn needs no chip of its own.
     val shown = tools.filterNot { it.visual != null && it.visual.kind != VisualKind.PHOTOS }
     if (shown.isEmpty()) return
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        shown.forEach { tool -> ToolActivityChip(tool, accent, onConfirmTool, onCancelTool) }
+        shown.forEach { tool -> ToolActivityChip(tool, accent, onConfirmTool, onCancelTool, onUndoTool) }
     }
 }
 
@@ -110,7 +119,8 @@ private fun ToolActivityChip(
     tool: ToolExecutionResult,
     accent: Color,
     onConfirmTool: () -> Unit,
-    onCancelTool: () -> Unit
+    onCancelTool: () -> Unit,
+    onUndoTool: (ToolExecutionResult) -> Unit
 ) {
     val presentation = presentationFor(tool.toolName)
     val failed = !tool.success && !tool.isPending
@@ -118,13 +128,16 @@ private fun ToolActivityChip(
     val errorColor = Color(0xFFF87171)
     val tint = when {
         failed -> errorColor
-        tool.awaitingConfirmation -> waitingColor
+        tool.awaitingConfirmation || tool.needsUser -> waitingColor
         else -> accent
     }
     val label = when {
         tool.isPending -> "${presentation.runningLabel}…"
         tool.awaitingConfirmation -> "Waiting for your OK"
         failed -> "${presentation.doneLabel} failed"
+        tool.undone -> if (tool.toolName == "create_calendar_event") "Removed" else "Undone"
+        tool.needsUser && tool.toolName == "create_calendar_event" -> "Not saved yet"
+        tool.needsUser -> if (tool.undoSaved != null) "Partly done" else "Which one?"
         else -> presentation.doneLabel
     }
     val detail = when {
@@ -132,6 +145,8 @@ private fun ToolActivityChip(
         tool.awaitingConfirmation -> tool.summary.takeIf { it.isNotBlank() } ?: tool.displayDetail
         else -> tool.displayDetail
     }
+    // The day and time the assistant understood are worth checking, so they are shown in full.
+    val detailBelow = tool.toolName in DATED_TOOLS && !tool.isPending
     val shape = RoundedCornerShape(12.dp)
     Column(
         modifier = Modifier
@@ -164,16 +179,42 @@ private fun ToolActivityChip(
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1
             )
-            if (!detail.isNullOrBlank()) {
+            if (!detail.isNullOrBlank() && !detailBelow) {
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = detail,
                     color = Color(0xFFCBD5E1),
                     fontSize = 12.sp,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
             }
+            if (tool.undo != null || tool.undoSaved != null) {
+                Text(
+                    text = "Undo",
+                    color = tint,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .padding(start = 4.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onUndoTool(tool) }
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                )
+            }
+        }
+        if (!detail.isNullOrBlank() && detailBelow) {
+            Text(
+                text = detail,
+                color = Color(0xFFCBD5E1),
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp)
+            )
         }
         if (tool.awaitingConfirmation) {
             Row(

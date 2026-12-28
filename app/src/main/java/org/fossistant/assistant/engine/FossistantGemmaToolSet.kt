@@ -230,9 +230,9 @@ class FossistantGemmaToolSet(
     @Tool(description = "Add a calendar event.")
     fun createCalendarEvent(
         @ToolParam(description = "What") title: String,
-        @ToolParam(description = "When, e.g. 'tomorrow 3pm', or empty") time: String,
+        @ToolParam(description = "When in English, 24h, e.g. 'tomorrow 15:00-16:00', '28 december'") time: String,
         @ToolParam(description = REPLY_HELP) reply: String
-    ): String = run("create_calendar_event", listOf(title, time).filter { it.isNotBlank() }.joinToString(", "), reply) {
+    ): String = run("create_calendar_event", null, reply) {
         executor.execute(
             ToolCallRequest(
                 "create_calendar_event",
@@ -285,6 +285,16 @@ class FossistantGemmaToolSet(
         @ToolParam(description = REPLY_HELP) reply: String
     ): String = run("append_note", title.ifBlank { content.take(40) }, reply) {
         executor.execute(ToolCallRequest("append_note", mapOf("title" to title.ifBlank { "Quick Note" }, "content" to content)))
+    }
+
+    @Tool(description = "Tick off or remove items of a saved list.")
+    fun updateList(
+        @ToolParam(description = "check, uncheck or remove") action: String,
+        @ToolParam(description = "Items, ';'-separated, 'all', or 'done' for ticked ones") items: String,
+        @ToolParam(description = "List title or empty") title: String,
+        @ToolParam(description = REPLY_HELP) reply: String
+    ): String = run("update_list", null, reply) {
+        executor.execute(ToolCallRequest("update_list", mapOf("action" to action, "items" to items, "title" to title)))
     }
 
     @Tool(description = "Read or search saved offline notes and lists.")
@@ -340,7 +350,27 @@ class FossistantGemmaToolSet(
         executor.execute(ToolCallRequest("create_pdf", mapOf("title" to title, "content" to content)))
     }
 
-    @Tool(description = "Run a request later or repeatedly.")
+    @Tool(description = "Remind the user of something at a time.")
+    fun setReminder(
+        @ToolParam(description = "What, e.g. 'Call Mom'") text: String,
+        @ToolParam(description = "When in English, 24h, e.g. 'friday 17:00', 'in 20 minutes', '28 december 9:00'") time: String,
+        @ToolParam(description = "once, daily, weekdays, weekly or monthly") repeat: String,
+        @ToolParam(description = REPLY_HELP) reply: String
+    ): String = run("set_reminder", null, reply) {
+        executor.execute(ToolCallRequest("set_reminder", mapOf("text" to text, "time" to time, "repeat" to repeat)))
+    }
+
+    @Tool(description = "List, cancel or move saved reminders and scheduled tasks.")
+    fun manageReminders(
+        @ToolParam(description = "list, cancel, done, snooze or move") action: String,
+        @ToolParam(description = "Its words or time, 'last', 'all reminders', 'all tasks'; empty lists all") which: String,
+        @ToolParam(description = "For move, snooze: new time in English, 24h, e.g. '18:00', '1 hour later'; else empty") time: String,
+        @ToolParam(description = REPLY_HELP) reply: String
+    ): String = run("manage_reminders", null, reply.unlessAsking(action, "", "list", "show", "read", "get")) {
+        executor.execute(ToolCallRequest("manage_reminders", mapOf("action" to action, "which" to which, "time" to time)))
+    }
+
+    @Tool(description = "Have the assistant do a request later or repeatedly. For reminders use set_reminder.")
     fun scheduleTask(
         @ToolParam(description = "Request, e.g. 'Summarize tech news'") instruction: String,
         @ToolParam(description = "HH:mm, 24h") time: String,
@@ -560,7 +590,7 @@ class FossistantGemmaToolSet(
         }
         onToolFinished(result.copy(toolName = toolName, displayDetail = detail?.takeIf { it.isNotBlank() } ?: result.displayDetail))
         val text = DeviceAndWebToolExecutor.clipAtWord(result.rawPayload?.takeIf { it.isNotBlank() } ?: result.summary, MAX_RESULT_CHARS)
-        if (result.success && !result.awaitingConfirmation && reply.isNotBlank()) onInstantReply(reply.trim())
+        if (result.success && !result.awaitingConfirmation && !result.needsUser && reply.isNotBlank()) onInstantReply(reply.trim())
         return if (result.success) text else "Error: $text"
     }
 

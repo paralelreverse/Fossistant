@@ -122,15 +122,60 @@ class AppShortcutsAndAssistantApiBridge(private val context: Context?) {
             "saturday" to java.util.Calendar.SATURDAY
         )
 
+        /** Recipe steps from one text: one per line, or per sentence. "2.5 dl" and "1. Mix" are not sentence ends. */
+        internal fun splitRecipeSteps(text: String): List<String> =
+            text.split(Regex("\\n+|(?<=[^\\d\\s][.!?])\\s+"))
+                .map { it.trim().replace(Regex("^(?:\\d{1,2}[.)]|[-*•])\\s+"), "").trimEnd('.').trim() }
+                .filter { it.isNotEmpty() }
+
+        /**
+         * True when an all-day event is on the day that starts at [localDayStartMs]. Calendars store all-day events
+         * as midnight to midnight in UTC, so by plain time a neighbouring day's event overlaps this one.
+         */
+        internal fun allDayEventIsOnDay(
+            beginUtcMs: Long,
+            endUtcMs: Long,
+            localDayStartMs: Long,
+            zone: java.time.ZoneId = java.time.ZoneId.systemDefault()
+        ): Boolean {
+            val day = java.time.Instant.ofEpochMilli(localDayStartMs).atZone(zone).toLocalDate().toEpochDay()
+            val first = Math.floorDiv(beginUtcMs, 86_400_000L)
+            val end = maxOf(Math.floorDiv(endUtcMs, 86_400_000L), first + 1)
+            return day in first until end
+        }
+
+        private val NUMBER_WORDS = mapOf(
+            "a couple of" to 2, "a" to 1, "an" to 1, "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5,
+            "six" to 6, "seven" to 7, "eight" to 8, "nine" to 9, "ten" to 10
+        )
+        private val NUMBER_WORD_REGEX =
+            Regex("\\b(${NUMBER_WORDS.keys.joinToString("|")})\\s+(?=(?:hour|minute|day|week|month)s?\\b)")
+
+        /** "in two weeks" -> "in 2 weeks", "half an hour later" -> "30 minutes later". */
+        internal fun numberWordsToDigits(text: String): String =
+            text.replace("an hour and a half", "90 minutes").replace("half an hour", "30 minutes")
+                .replace(NUMBER_WORD_REGEX) { "${NUMBER_WORDS[it.groupValues[1]]} " }
+
         internal fun parseRescheduleTargetMs(
             oldStartMs: Long,
             newTimeDescription: String,
             shiftMinutes: Int,
             nowMs: Long = System.currentTimeMillis()
-        ): Long {
-            val desc = newTimeDescription.trim()
+        ): Long = parseWhenMs(oldStartMs, newTimeDescription, nowMs) ?: (oldStartMs + shiftMinutes * 60_000L)
+
+        /** The moment [description] names, or null when it holds no day, time or amount this can read. */
+        internal fun parseWhenMs(oldStartMs: Long, description: String, nowMs: Long): Long? {
+            val desc = numberWordsToDigits(description.trim().lowercase(java.util.Locale.ENGLISH))
             if (desc.isNotEmpty()) {
-                val lower = desc.lowercase(java.util.Locale.ENGLISH)
+                val zone = java.time.ZoneId.systemDefault()
+                fun dateAt(ms: Long) = java.time.Instant.ofEpochMilli(ms).atZone(zone).toLocalDate()
+                SpokenDate.find(desc, today = dateAt(nowMs), from = dateAt(oldStartMs))?.let { found ->
+                    val oldTime = java.time.Instant.ofEpochMilli(oldStartMs).atZone(zone).toLocalTime().withSecond(0).withNano(0)
+                    val time = org.fossistant.assistant.features.TaskScheduler.parseTime(found.rest)
+                        ?.let { (hour, minute) -> java.time.LocalTime.of(hour, minute) } ?: oldTime
+                    return found.date.atTime(time).atZone(zone).toInstant().toEpochMilli()
+                }
+                val lower = desc
                 RELATIVE_DURATION_REGEX.find(lower)?.let { m ->
                     val prefix = m.groupValues[1].trim()
                     val amount = m.groupValues[2].toDoubleOrNull()
@@ -186,17 +231,7 @@ class AppShortcutsAndAssistantApiBridge(private val context: Context?) {
                     return cal.timeInMillis
                 }
             }
-            return oldStartMs + shiftMinutes * 60_000L
-        }
-
-        internal fun parseEventStartMs(timeDescription: String?, nowMs: Long = System.currentTimeMillis()): Long {
-            if (timeDescription.isNullOrBlank()) return nowMs + 3_600_000L
-            return parseRescheduleTargetMs(
-                oldStartMs = nowMs + 3_600_000L,
-                newTimeDescription = timeDescription,
-                shiftMinutes = 60,
-                nowMs = nowMs
-            )
+            return null
         }
 
         private val appSearchExecutor = Executors.newSingleThreadExecutor { r ->
@@ -267,7 +302,7 @@ class AppShortcutsAndAssistantApiBridge(private val context: Context?) {
                 features.scheduleFromTool(
                     instruction = "Family Bell: Media Alarm '$mediaQuery'",
                     time = formattedTime,
-                    repeat = "daily",
+                    repeat = "once", // like the clock app's alarm set below
                     speakResult = true
                 )
             }
@@ -324,7 +359,13 @@ class AppShortcutsAndAssistantApiBridge(private val context: Context?) {
                 for ((k, steps) in savedCookbookRecipes) {
                     root.put(k, JSONArray(steps))
                 }
-                file.writeText(root.toString(2))
+                // Written next to it first, so a crash halfway can't leave a broken cookbook.
+                val temp = File(dir, "cookbook.json.tmp")
+                temp.writeText(root.toString(2))
+                if (!temp.renameTo(file)) {
+                    temp.copyTo(file, overwrite = true)
+                    temp.delete()
+                }
             }.onFailure { AppLogger.w("AssistantBridge", "Couldn't save cookbook: ${it.message}") }
         }
     }
@@ -338,7 +379,7 @@ class AppShortcutsAndAssistantApiBridge(private val context: Context?) {
         val key = recipeName.trim().lowercase().ifEmpty { "classic carbonara" }
         return when (action.lowercase()) {
             "save", "add" -> {
-                val steps = stepsText?.split(Regex("[.\n]+"))?.map { it.trim() }?.filter { it.isNotEmpty() }
+                val steps = stepsText?.let { splitRecipeSteps(it) }?.takeIf { it.isNotEmpty() }
                     ?: listOf("Prepare ingredients for $recipeName and cook to taste.")
                 savedCookbookRecipes[key] = steps
                 persistCookbookToDisk()
@@ -527,7 +568,10 @@ class AppShortcutsAndAssistantApiBridge(private val context: Context?) {
                 args,
                 "${CalendarContract.Events.DTSTART} ASC"
             )?.use { cursor ->
-                if (cursor.moveToFirst()) {
+                // The next one that hasn't started yet; one from the past day only when there is no other.
+                var found = cursor.moveToFirst()
+                while (found && cursor.getLong(2) < nowMs) found = cursor.moveToNext()
+                if (found || cursor.moveToLast()) {
                     val eventId = cursor.getLong(0)
                     val matchedTitle = cursor.getString(1) ?: eventTitleQuery
                     val oldStart = cursor.getLong(2)
@@ -535,7 +579,13 @@ class AppShortcutsAndAssistantApiBridge(private val context: Context?) {
                     val isRecurring = !cursor.getString(4).isNullOrBlank()
                     val durationIso = cursor.getString(5)
                     val durationMs = (oldEnd - oldStart).coerceAtLeast(15 * 60_000L)
-                    val newStart = parseRescheduleTargetMs(oldStart, newTimeDescription, shiftMinutes)
+                    val unclear = newTimeDescription.isNotBlank() && !newTimeDescription.contains("later", ignoreCase = true)
+                    val newStart = parseWhenMs(oldStart, newTimeDescription, nowMs)
+                        ?: if (unclear) {
+                            return BridgeResult(false, "I couldn't tell when \"$newTimeDescription\" is, so \"$matchedTitle\" wasn't moved. Ask for the day and time.")
+                        } else {
+                            oldStart + shiftMinutes * 60_000L
+                        }
                     val values = ContentValues().apply {
                         put(CalendarContract.Events.DTSTART, newStart)
                         if (!isRecurring) {
@@ -545,8 +595,12 @@ class AppShortcutsAndAssistantApiBridge(private val context: Context?) {
                         }
                     }
                     val updateUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
-                    context.contentResolver.update(updateUri, values, null, null)
-                    return BridgeResult(true, "Rescheduled \"$matchedTitle\" to $newTimeDescription.")
+                    if (context.contentResolver.update(updateUri, values, null, null) == 0) {
+                        return BridgeResult(false, "The calendar didn't accept the change to \"$matchedTitle\".")
+                    }
+                    val newTime = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT)
+                        .format(java.util.Date(newStart))
+                    return BridgeResult(true, "Rescheduled \"$matchedTitle\" to $newTime.")
                 }
             }
             BridgeResult(false, "No upcoming calendar event matching \"$eventTitleQuery\" was found.")
@@ -1044,6 +1098,7 @@ class AppShortcutsAndAssistantApiBridge(private val context: Context?) {
                 while (c.moveToNext() && events.size < 15) {
                     val title = c.getString(0)?.takeIf { it.isNotBlank() } ?: "(no title)"
                     val allDay = c.getInt(3) == 1
+                    if (allDay && !allDayEventIsOnDay(c.getLong(1), c.getLong(2), startMs)) continue
                     val where = c.getString(4)?.takeIf { it.isNotBlank() }?.let { " at $it" }.orEmpty()
                     events += if (allDay) {
                         "All day: $title$where"
@@ -1169,7 +1224,8 @@ class AppShortcutsAndAssistantApiBridge(private val context: Context?) {
                     val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     if (nm.isNotificationPolicyAccessGranted) {
                         nm.setInterruptionFilter(
-                            if (enable) NotificationManager.INTERRUPTION_FILTER_NONE
+                            // Priority only, like the phone's own switch. "None" would also silence alarms.
+                            if (enable) NotificationManager.INTERRUPTION_FILTER_PRIORITY
                             else NotificationManager.INTERRUPTION_FILTER_ALL
                         )
                         "Do Not Disturb turned ${if (enable) "on" else "off"}"

@@ -15,7 +15,7 @@
     @com.google.ai.edge.litertlm.Tool <methods>;
 }
 
-# LFM3's tool catalog and the Gemma call recovery look the tools up with Kotlin reflection
+# The recovery of tool calls LiteRT couldn't read looks the tools up with Kotlin reflection
 -keep class kotlin.reflect.** { *; }
 -dontwarn kotlin.reflect.**
 

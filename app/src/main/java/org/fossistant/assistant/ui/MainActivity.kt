@@ -195,6 +195,9 @@ class MainActivity : ComponentActivity() {
             val lifecycleState by lifecycle.currentStateFlow.collectAsState()
             val isScreenResumed = lifecycleState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
             val moodTheme = uiState.moodTheme
+            // The setup is always dark.
+            val hasLightBackground = uiState.colorMode == org.fossistant.assistant.model.AppColorMode.LIGHT && !uiState.showOnboarding
+            androidx.compose.runtime.SideEffect { matchSystemBars(hasLightBackground, Color(0xFFF3F6FB)) }
 
             // Dynamically update Activity Title, Recent Tasks label/icon, and Launcher <activity-alias> icon
             LaunchedEffect(uiState.aiName, uiState.moodTheme) {
@@ -568,6 +571,7 @@ class MainActivity : ComponentActivity() {
                         onEditUserMessage = { id, newText -> viewModel.editAndResendUserMessage(id, newText) },
                         onConfirmTool = { viewModel.resolvePendingToolConfirmation(true) },
                         onCancelTool = { viewModel.resolvePendingToolConfirmation(false) },
+                        onUndoTool = { viewModel.undoTool(it) },
                         onSelectColorMode = { viewModel.setColorMode(it) },
                         onToggleSyncLauncherIcon = { viewModel.toggleSyncLauncherIcon(it) },
                         onStartModelDownload = { viewModel.startModelDownload() },
@@ -852,7 +856,7 @@ class MainActivity : ComponentActivity() {
                         missingBytes = viewModel::modelBytesMissing,
                         bytesOnPhone = viewModel::modelBytesOnPhone,
                         freeBytes = viewModel::freeStorageBytes,
-                        onChoose = viewModel::chooseModel,
+                        onDownload = viewModel::startModelDownload,
                         onPause = viewModel::cancelModelDownload,
                         onImport = viewModel::requestModelImport,
                         onDelete = viewModel::deleteModel,
@@ -873,7 +877,6 @@ class MainActivity : ComponentActivity() {
                         uiState = uiState,
                         onUnloadModel = { viewModel.releaseGemmaFromRamNow() },
                         onCompressContext = { viewModel.compressChatContext() },
-                        onSwitchModel = { showAiModelDialog = true },
                         onOpenHardwareSettings = { showHardwareAccelerationDialog = true },
                         onDismiss = { showInspectorDialog = false }
                     )
@@ -1250,11 +1253,12 @@ data class FeatureUiActions(
     val onEditUserMessage: (String, String) -> Unit = { _, _ -> },
     val onConfirmTool: () -> Unit = {},
     val onCancelTool: () -> Unit = {},
+    val onUndoTool: (org.fossistant.assistant.model.ToolExecutionResult) -> Unit = {},
     val onSelectColorMode: (org.fossistant.assistant.model.AppColorMode) -> Unit = {},
     val onToggleSyncLauncherIcon: (Boolean) -> Unit = {},
     val onStartModelDownload: () -> Unit = {},
     val onCancelModelDownload: () -> Unit = {},
-    /** Settings > AI Model: switch between Gemma and LFM3-VL. */
+    /** Settings > AI Model: the language model's download and what it can do. */
     val onOpenAiModel: () -> Unit = {},
     val onOpenStorageManager: () -> Unit = {},
     val onOpenModelInspector: () -> Unit = {},
@@ -1813,10 +1817,13 @@ fun BiomorphicFossistantApp(
                     }
 
                     val dlPhase = uiState.modelDownload.phase
+                    val languageModelMissing = !uiState.isGemmaLoadedInRam && !uiState.isGemmaLoadingMemory &&
+                        uiState.gemmaMemoryStatus.contains("Missing", ignoreCase = true)
+                    val voiceModelMissing = uiState.whisperMemoryStatus.contains("Missing", ignoreCase = true) &&
+                        !FossistantApp.voiceGoesToModel
                     val showModelDownloadBanner = dlPhase != org.fossistant.assistant.engine.ModelDownloadManager.Phase.IDLE &&
                         dlPhase != org.fossistant.assistant.engine.ModelDownloadManager.Phase.DONE ||
-                        (!uiState.isGemmaLoadedInRam && !uiState.isGemmaLoadingMemory &&
-                            uiState.gemmaMemoryStatus.contains("Missing", ignoreCase = true))
+                        languageModelMissing || voiceModelMissing
                     AnimatedVisibility(visible = showModelDownloadBanner) {
                         Row(
                             modifier = Modifier
@@ -1842,7 +1849,10 @@ fun BiomorphicFossistantApp(
                                             "Preparing model for this device…"
                                         org.fossistant.assistant.engine.ModelDownloadManager.Phase.ERROR ->
                                             uiState.modelDownload.error ?: "Model download interrupted"
-                                        else -> "${uiState.primaryModelDisplayName} needs to be downloaded"
+                                        else -> modelsToDownloadText(
+                                            uiState.primaryModelDisplayName.takeIf { languageModelMissing },
+                                            uiState.whisperModelChoice.takeIf { voiceModelMissing }
+                                        )
                                     },
                                     color = Color(0xFFE2E8F0),
                                     fontSize = 12.5.sp,
@@ -1860,20 +1870,6 @@ fun BiomorphicFossistantApp(
                             val isActiveDownload = dlPhase == org.fossistant.assistant.engine.ModelDownloadManager.Phase.DOWNLOADING ||
                                 dlPhase == org.fossistant.assistant.engine.ModelDownloadManager.Phase.WAITING_FOR_WIFI ||
                                 dlPhase == org.fossistant.assistant.engine.ModelDownloadManager.Phase.VERIFYING
-                            // The other model failed to download: the current one still works, so this can go away.
-                            if (dlPhase == org.fossistant.assistant.engine.ModelDownloadManager.Phase.ERROR &&
-                                uiState.modelDownload.model != uiState.primaryModelChoice
-                            ) {
-                                Text(
-                                    text = "Dismiss",
-                                    color = Color(0xFF94A3B8),
-                                    fontSize = 13.sp,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .clickable { featureActions.onCancelModelDownload() }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                                )
-                            }
                             if (dlPhase != org.fossistant.assistant.engine.ModelDownloadManager.Phase.PREPARING) Text(
                                 text = when {
                                     isActiveDownload -> "Pause"
@@ -1957,7 +1953,8 @@ fun BiomorphicFossistantApp(
                                     onRegenerate = featureActions.onRegenerateLast,
                                     onEditMessage = { newText -> featureActions.onEditUserMessage(msg.id, newText) },
                                     onConfirmTool = featureActions.onConfirmTool,
-                                    onCancelTool = featureActions.onCancelTool
+                                    onCancelTool = featureActions.onCancelTool,
+                                    onUndoTool = featureActions.onUndoTool
                                 )
                             }
                         }
@@ -2689,7 +2686,8 @@ private fun BiomorphicChatBubbleRow(
     onRegenerate: () -> Unit = {},
     onEditMessage: (String) -> Unit = {},
     onConfirmTool: () -> Unit = {},
-    onCancelTool: () -> Unit = {}
+    onCancelTool: () -> Unit = {},
+    onUndoTool: (org.fossistant.assistant.model.ToolExecutionResult) -> Unit = {}
 ) {
     val isUser = message.isUser
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -2825,6 +2823,7 @@ private fun BiomorphicChatBubbleRow(
                     accent = moodTheme.secondaryAccent,
                     onConfirmTool = onConfirmTool,
                     onCancelTool = onCancelTool,
+                    onUndoTool = onUndoTool,
                     modifier = Modifier.padding(bottom = 8.dp)
                 )
                 org.fossistant.assistant.ui.components.ToolVisuals(
@@ -3655,14 +3654,12 @@ private fun BiomorphicSettingsScreen(
             )
         }
 
-        if (!uiState.primaryModelChoice.manualToolCalls) {
-            SettingsGlassRowToggle(
-                title = if (uiState.strictToolCalls) "Strict Tool Calls: On" else "Strict Tool Calls: Off",
-                checked = uiState.strictToolCalls,
-                moodTheme = moodTheme,
-                onCheckedChange = featureActions.onToggleStrictToolCalls
-            )
-        }
+        SettingsGlassRowToggle(
+            title = if (uiState.strictToolCalls) "Strict Tool Calls: On" else "Strict Tool Calls: Off",
+            checked = uiState.strictToolCalls,
+            moodTheme = moodTheme,
+            onCheckedChange = featureActions.onToggleStrictToolCalls
+        )
 
         if (uiState.primaryModelChoice.supportsAudio) {
             SettingsGlassRowToggle(
@@ -3707,6 +3704,7 @@ private fun BiomorphicSettingsScreen(
 
         SettingsSectionLabel("SYSTEM", sectionColor)
 
+        UpdateSettingsRows(moodTheme)
         SettingsGlassRowChevron(
             title = "Setup & guide (language, models, permissions)",
             moodTheme = moodTheme,
@@ -3733,7 +3731,7 @@ private fun SettingsSectionLabel(title: String, color: Color) {
 }
 
 @Composable
-private fun SettingsGlassRowToggle(
+internal fun SettingsGlassRowToggle(
     title: String,
     checked: Boolean,
     moodTheme: BlobMoodTheme,
@@ -3780,7 +3778,7 @@ private fun SettingsGlassRowToggle(
 }
 
 @Composable
-private fun SettingsGlassRowChevron(
+internal fun SettingsGlassRowChevron(
     title: String,
     moodTheme: BlobMoodTheme,
     onClick: () -> Unit

@@ -7,6 +7,7 @@ import android.media.MediaPlayer
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -24,9 +25,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckBox
@@ -66,8 +72,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -77,7 +87,9 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.fossistant.assistant.FossistantApp
+import org.fossistant.assistant.features.ChecklistItem
 import org.fossistant.assistant.features.Connector
+import org.fossistant.assistant.features.EMPTY_CHECKLIST
 import org.fossistant.assistant.features.InterpreterSession
 import org.fossistant.assistant.features.LocalNote
 import org.fossistant.assistant.features.PdfExporter
@@ -90,8 +102,11 @@ import org.fossistant.assistant.features.Skill
 import org.fossistant.assistant.features.TaskRepeat
 import org.fossistant.assistant.features.TaskRunnerService
 import org.fossistant.assistant.features.TaskScheduler
+import org.fossistant.assistant.features.checklistItemsOf
+import org.fossistant.assistant.features.composeNote
 import org.fossistant.assistant.features.isChecklistLine
-import org.fossistant.assistant.features.toggleNoteChecklistLine
+import org.fossistant.assistant.features.noteTextOf
+import org.fossistant.assistant.features.readableNote
 import org.fossistant.assistant.model.SupportedLanguage
 import java.io.File
 import java.text.DateFormat
@@ -161,9 +176,8 @@ private fun LanguagePickerDialog(onPick: (SupportedLanguage) -> Unit, onDismiss:
     var query by remember { mutableStateOf("") }
     val languages = SupportedLanguage.entries.filterNot { it.isAuto }
         .filter { query.isBlank() || it.displayName.contains(query, true) || it.englishName.contains(query, true) }
-    AlertDialog(
+    EditorDialog(
         onDismissRequest = onDismiss,
-        containerColor = Card,
         title = { Text("Language", color = TextPrimary) },
         text = {
             Column {
@@ -469,7 +483,7 @@ internal fun NotesScreen(onAskInChat: (String) -> Unit) {
                 editing = LocalNote(title = "", content = "")
             }
             SecondaryButton("+ Checklist", Modifier.weight(1f)) {
-                editing = LocalNote(title = "Checklist", content = "- [ ] ")
+                editing = LocalNote(title = "Checklist", content = EMPTY_CHECKLIST)
             }
         }
         if (notes.isNotEmpty()) {
@@ -522,7 +536,7 @@ internal fun NotesScreen(onAskInChat: (String) -> Unit) {
                         if (note.content.isNotBlank()) {
                             Spacer(Modifier.height(4.dp))
                             SectionText(
-                                note.content.replace("\n", " • ").take(120)
+                                readableNote(note.content).lines().filter { it.isNotBlank() }.joinToString(" • ").take(120)
                             )
                         }
                     }
@@ -552,6 +566,7 @@ internal fun NotesScreen(onAskInChat: (String) -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun NoteEditorDialog(
     initial: LocalNote,
@@ -564,16 +579,28 @@ private fun NoteEditorDialog(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var title by remember(initial.id) { mutableStateOf(initial.title) }
-    var content by remember(initial.id) { mutableStateOf(initial.content) }
+    var text by remember(initial.id) { mutableStateOf(noteTextOf(initial.content)) }
+    var items by remember(initial.id) { mutableStateOf(checklistItemsOf(initial.content)) }
+    val hasChecklist = remember(initial.id) { initial.content.lines().any(::isChecklistLine) }
     var pinned by remember(initial.id) { mutableStateOf(initial.pinned) }
-    var newChecklistItem by remember(initial.id) { mutableStateOf("") }
+    var newItem by remember(initial.id) { mutableStateOf("") }
 
-    val lines = remember(content) { content.replace("\r\n", "\n").split('\n') }
-    val checklistIndices = remember(lines) { lines.indices.filter { isChecklistLine(lines[it]) } }
+    var itemsAdded by remember(initial.id) { mutableIntStateOf(0) }
+    val addItemField = remember { BringIntoViewRequester() }
+    // A longer list pushes the field down; keep it in view for the next item.
+    LaunchedEffect(itemsAdded) { if (itemsAdded > 0) addItemField.bringIntoView() }
 
-    AlertDialog(
+    fun addNewItem() {
+        if (newItem.isNotBlank()) {
+            items = items + ChecklistItem(newItem.trim())
+            itemsAdded++
+        }
+        newItem = ""
+    }
+    fun content() = composeNote(initial.content, text, items)
+
+    EditorDialog(
         onDismissRequest = onDismiss,
-        containerColor = Card,
         title = {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(if (isExisting) "Edit note" else "New note", color = TextPrimary)
@@ -599,65 +626,69 @@ private fun NoteEditorDialog(
                     colors = FieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
-                if (checklistIndices.isNotEmpty()) {
-                    Text("Checklist items", color = Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    checklistIndices.forEach { idx ->
-                        val rawLine = lines[idx]
-                        val checked = Regex("^\\s*(?:[-*•]\\s+)?\\[[xX]\\]").containsMatchIn(rawLine)
-                        val label = rawLine.replace(Regex("^\\s*(?:[-*•]\\s+)?\\[[ xX]\\]\\s*"), "")
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    val updated = toggleNoteChecklistLine(content, idx)
-                                    content = updated
-                                    if (isExisting) {
-                                        features.notes.upsert(initial.copy(title = title.ifBlank { "Untitled" }, content = updated, pinned = pinned, updatedMs = System.currentTimeMillis()))
-                                    }
+                if (hasChecklist) {
+                    items.forEachIndexed { index, item ->
+                        fun change(new: ChecklistItem) {
+                            items = items.toMutableList().also { it[index] = new }
+                        }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(modifier = Modifier.size(40.dp), onClick = {
+                                change(item.copy(checked = !item.checked))
+                                // Ticking something off counts without pressing Save.
+                                if (isExisting) {
+                                    features.notes.update(initial.id) { it.copy(content = content(), updatedMs = System.currentTimeMillis()) }
                                 }
-                                .padding(vertical = 4.dp, horizontal = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = if (checked) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
-                                contentDescription = null,
-                                tint = if (checked) Accent else TextSecondary,
-                                modifier = Modifier.size(18.dp)
+                            }) {
+                                Icon(
+                                    imageVector = if (item.checked) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                                    contentDescription = if (item.checked) "Done: ${item.text}" else "Not done: ${item.text}",
+                                    tint = if (item.checked) Accent else TextSecondary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            BasicTextField(
+                                value = item.text,
+                                onValueChange = { change(item.copy(text = it.replace("\n", " "))) },
+                                textStyle = TextStyle(
+                                    color = if (item.checked) TextSecondary else TextPrimary,
+                                    fontSize = 15.sp,
+                                    textDecoration = if (item.checked) TextDecoration.LineThrough else null
+                                ),
+                                cursorBrush = SolidColor(Accent),
+                                modifier = Modifier.weight(1f).padding(vertical = 8.dp)
                             )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = label.ifBlank { "(empty item)" },
-                                color = if (checked) TextSecondary else TextPrimary,
-                                fontSize = 14.sp,
-                                textDecoration = if (checked) TextDecoration.LineThrough else null
-                            )
+                            IconButton(modifier = Modifier.size(40.dp), onClick = { items = items.filterIndexed { i, _ -> i != index } }) {
+                                Icon(Icons.Default.Close, contentDescription = "Remove ${item.text}", tint = TextSecondary, modifier = Modifier.size(16.dp))
+                            }
                         }
                     }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth().bringIntoViewRequester(addItemField),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         OutlinedTextField(
-                            value = newChecklistItem,
-                            onValueChange = { newChecklistItem = it },
+                            value = newItem,
+                            onValueChange = { newItem = it },
                             label = { Text("Add item") },
                             singleLine = true,
+                            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { addNewItem() }),
                             colors = FieldColors(),
                             modifier = Modifier.weight(1f)
                         )
-                        SecondaryButton("Add", enabled = newChecklistItem.isNotBlank()) {
-                            val item = "- [ ] ${newChecklistItem.trim()}"
-                            content = if (content.isBlank()) item else "$content\n$item"
-                            newChecklistItem = ""
-                        }
+                        SecondaryButton("Add", enabled = newItem.isNotBlank()) { addNewItem() }
                     }
                 }
                 OutlinedTextField(
-                    value = content,
-                    onValueChange = { content = it },
-                    label = { Text("Note body") },
-                    minLines = 5,
+                    value = text,
+                    onValueChange = { text = it },
+                    label = { Text(if (hasChecklist) "Notes (optional)" else "Note") },
+                    minLines = if (hasChecklist) 1 else 5,
                     colors = FieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
+                val content = content()
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     SecondaryButton("PDF", enabled = content.isNotBlank() || title.isNotBlank()) {
                         val cleanTitle = title.trim().ifBlank { "Note" }
@@ -676,7 +707,7 @@ private fun NoteEditorDialog(
                         val share = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
                             putExtra(Intent.EXTRA_SUBJECT, title.trim().ifBlank { "Fossistant Note" })
-                            putExtra(Intent.EXTRA_TEXT, listOf(title.trim(), content.trim()).filter { it.isNotBlank() }.joinToString("\n\n"))
+                            putExtra(Intent.EXTRA_TEXT, listOf(title.trim(), readableNote(content).trim()).filter { it.isNotBlank() }.joinToString("\n\n"))
                         }
                         context.startActivity(Intent.createChooser(share, "Share note"))
                     }
@@ -685,10 +716,11 @@ private fun NoteEditorDialog(
         },
         confirmButton = {
             TextButton(onClick = {
+                addNewItem() // typed but not added yet
                 onSave(
                     initial.copy(
                         title = title.trim().ifBlank { "Quick Note" },
-                        content = content.trim(),
+                        content = content().trim('\n').ifEmpty { if (hasChecklist) EMPTY_CHECKLIST else "" },
                         pinned = pinned
                     )
                 )
@@ -836,9 +868,8 @@ private fun TaskEditorDialog(
         enabled = true,
         lastRunMs = if (repeat == TaskRepeat.ONCE) 0L else initial.lastRunMs
     )
-    AlertDialog(
+    EditorDialog(
         onDismissRequest = onDismiss,
-        containerColor = Card,
         title = { Text(if (initial.instruction.isBlank()) "New task" else "Edit task", color = TextPrimary) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -896,9 +927,8 @@ internal fun SkillsScreen() {
         var triggers by remember(skill.id) { mutableStateOf(skill.triggers.joinToString(", ")) }
         var instructions by remember(skill.id) { mutableStateOf(skill.instructions) }
         val valid = name.isNotBlank() && triggers.isNotBlank() && instructions.isNotBlank()
-        AlertDialog(
+        EditorDialog(
             onDismissRequest = { editing = null },
-            containerColor = Card,
             title = { Text(if (skill.name.isBlank()) "New skill" else "Edit skill", color = TextPrimary) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1014,9 +1044,8 @@ internal fun ProjectsScreen(onStartChat: (String) -> Unit) {
     }
     if (creating) {
         var name by remember { mutableStateOf("") }
-        AlertDialog(
+        EditorDialog(
             onDismissRequest = { creating = false },
-            containerColor = Card,
             title = { Text("New project", color = TextPrimary) },
             text = { OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name") }, singleLine = true, colors = FieldColors()) },
             confirmButton = {
@@ -1076,12 +1105,11 @@ internal fun ConnectorsScreen() {
         var name by remember(c.id) { mutableStateOf(c.name) }
         var url by remember(c.id) { mutableStateOf(c.url) }
         var token by remember(c.id) { mutableStateOf(org.fossistant.assistant.util.SecretCipher.decrypt(c.token)) }
-        AlertDialog(
+        EditorDialog(
             onDismissRequest = { editing = null },
-            containerColor = Card,
             title = { Text(if (c.url.isBlank()) "Add connector" else "Edit connector", color = TextPrimary) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name") }, singleLine = true, colors = FieldColors())
                     OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("Server URL") }, singleLine = true, colors = FieldColors())
                     OutlinedTextField(value = token, onValueChange = { token = it }, label = { Text("Access token (optional)") }, singleLine = true, colors = FieldColors())

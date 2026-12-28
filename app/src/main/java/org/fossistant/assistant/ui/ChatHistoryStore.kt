@@ -30,9 +30,6 @@ class ChatHistoryStore(
         Thread(runnable, "ChatHistoryWriter").apply { isDaemon = true }
     }
     private val diskLoaded = AtomicBoolean(false)
-    private val deletedIdsBeforeLoad = java.util.Collections.synchronizedSet(HashSet<String>())
-    @Volatile
-    private var clearedBeforeLoad = false
     @Volatile
     private var lastChatWrittenBeforeLoad = false
 
@@ -48,22 +45,22 @@ class ChatHistoryStore(
 
     /** Loads persisted chats and last-chat pointer once (safe to call from `Dispatchers.IO`). */
     fun loadIfNeeded() {
-        if (!diskLoaded.compareAndSet(false, true)) return
+        if (diskLoaded.get()) return
+        // A second caller waits here: going on with a half-loaded list would save it over all chats.
         synchronized(this) {
-            if (!lastChatWrittenBeforeLoad && cachedLastChat == null) {
-                cachedLastChat = readLastChat()
-            }
-            if (clearedBeforeLoad) return
-            val fromDisk = load()
-            if (fromDisk.isEmpty()) return
-            _sessions.update { current ->
-                val currentIds = current.mapTo(HashSet()) { it.id }
-                val filteredDisk = fromDisk.filter { it.id !in deletedIdsBeforeLoad && it.id !in currentIds }
-                (current + filteredDisk)
-                    .sortedWith(compareByDescending<PreviousChatSession> { it.pinned }.thenByDescending { it.updatedAtEpochMs })
-                    .take(MAX_CHATS)
-            }
+            if (diskLoaded.get()) return
+            loadLocked()
+            diskLoaded.set(true)
         }
+    }
+
+    private fun loadLocked() {
+        if (!lastChatWrittenBeforeLoad && cachedLastChat == null) {
+            cachedLastChat = readLastChat()
+        }
+        _sessions.value = load()
+            .sortedWith(compareByDescending<PreviousChatSession> { it.pinned }.thenByDescending { it.updatedAtEpochMs })
+            .take(MAX_CHATS)
     }
 
     /** Inserts or replaces a chat and moves it to the top of its section (pinned vs recent). */
@@ -79,7 +76,6 @@ class ChatHistoryStore(
                 )
             }
         )
-        deletedIdsBeforeLoad.remove(cleaned.id)
         _sessions.update { current ->
             (listOf(cleaned) + current.filterNot { it.id == session.id })
                 .sortedWith(compareByDescending<PreviousChatSession> { it.pinned })
@@ -161,7 +157,6 @@ class ChatHistoryStore(
 
     fun delete(sessionId: String) {
         loadIfNeeded()
-        if (!diskLoaded.get()) deletedIdsBeforeLoad.add(sessionId)
         val removed = _sessions.value.firstOrNull { it.id == sessionId }
         val remaining = _sessions.value.filterNot { it.id == sessionId }
         _sessions.value = remaining
@@ -170,9 +165,8 @@ class ChatHistoryStore(
     }
 
     fun clear() {
-        clearedBeforeLoad = true
+        loadIfNeeded()
         val old = _sessions.value
-        deletedIdsBeforeLoad.clear()
         _sessions.value = emptyList()
         deleteOrphanedAttachments(old, emptyList())
         persist()

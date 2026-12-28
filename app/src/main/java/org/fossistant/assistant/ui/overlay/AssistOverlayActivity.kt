@@ -265,6 +265,7 @@ class AssistOverlayActivity : ComponentActivity() {
                 onSpeakMessage = { text -> viewModel.speakMessage(text) },
                 onConfirmTool = { viewModel.resolvePendingToolConfirmation(true) },
                 onCancelTool = { viewModel.resolvePendingToolConfirmation(false) },
+                onUndoTool = { viewModel.undoTool(it) },
                 onOpenFullApp = {
                     val chatId = uiState.currentChatSessionId
                     viewModel.stopVoiceAndTts()
@@ -345,7 +346,7 @@ class AssistOverlayActivity : ComponentActivity() {
                 "Screen sharing needs the Fossistant accessibility service. Enable it in Android Settings > Accessibility."
             )
             !FossistantApp.primaryModelChoice.supportsVision -> viewModel.reportError(
-                "${FossistantApp.primaryModelChoice.displayName} can't see images. Pick another model in Settings > AI Model to share your screen."
+                "${FossistantApp.primaryModelChoice.displayName} can't see images, so it can't look at your screen."
             )
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ->
                 viewModel.reportError("Screen sharing needs the microphone permission.")
@@ -397,6 +398,7 @@ fun AssistOverlayScreen(
     onSpeakMessage: (String) -> Unit,
     onConfirmTool: () -> Unit = {},
     onCancelTool: () -> Unit = {},
+    onUndoTool: (org.fossistant.assistant.model.ToolExecutionResult) -> Unit = {},
     onOpenFullApp: () -> Unit = {},
     onDismissError: () -> Unit,
     onBlobClick: () -> Unit = {},
@@ -697,7 +699,8 @@ fun AssistOverlayScreen(
                                     accent = moodTheme.secondaryAccent,
                                     modifier = Modifier.padding(bottom = 6.dp),
                                     onConfirmTool = onConfirmTool,
-                                    onCancelTool = onCancelTool
+                                    onCancelTool = onCancelTool,
+                                    onUndoTool = onUndoTool
                                 )
                                 org.fossistant.assistant.ui.components.ToolVisuals(
                                     tools = tools,

@@ -2,6 +2,7 @@ package org.fossistant.assistant.engine
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +20,7 @@ import kotlinx.coroutines.withContext
 import org.fossistant.assistant.model.ImageGenFile
 import org.fossistant.assistant.model.ImageGenFiles
 import org.fossistant.assistant.model.ImageGenModelChoice
+import org.fossistant.assistant.util.AppLogger
 import org.fossistant.assistant.util.ResumableFileDownloader
 import java.io.File
 import java.io.FileOutputStream
@@ -27,11 +29,12 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 
 /**
- * On-device image generation with stable-diffusion.cpp (`libsd_jni.so`, CPU). Model files are downloaded on the
+ * On-device image generation with stable-diffusion.cpp (`libsd_jni.so`), on the phone's GPU (Vulkan) or its CPU,
+ * whichever [ImageGenSpeedTest] finds faster. Model files are downloaded on the
  * phone the first time a model is picked (not shipped in the APK), checked against their SHA-256, and kept in
  * `files/imagegen`. The loaded model is freed after a short idle time so it doesn't sit next to the chat model.
  */
-class ImageGenEngine(private val context: Context) {
+class ImageGenEngine(private val context: Context, private val onFreed: () -> Unit = {}) {
 
     data class DownloadProgress(
         val downloadedBytes: Long,
@@ -63,19 +66,18 @@ class ImageGenEngine(private val context: Context) {
     private var handle = 0L
     private var loadedChoice: ImageGenModelChoice? = null
     private var loadedWithTinyVae: Boolean? = null
-    private var loadedUseGpu: Boolean? = null
+    private var loadedThreads = 0
     private var idleFreeJob: Job? = null
 
-    @Volatile
-    var isUsingGpu: Boolean = false
-        private set
+    private var isUsingGpu = false
+    private val history = ImageGenHistoryPrefs(context)
 
-    val computeKind: String
-        get() = when {
-            handle == 0L -> "Standby"
-            isUsingGpu -> "GPU (Vulkan)"
-            else -> "CPU"
-        }
+    /** Set by [cancelGeneration]: a picture that stops because of it is not a failure to retry on the CPU. */
+    @Volatile
+    private var cancelRequested = false
+
+    /** A finished picture and the line to show with it (how long it took, and on what). */
+    class GeneratedImage(val file: File, val summary: String)
 
     init {
         // Files from models the app no longer offers (the first SD 1.5 Q4_0 and its LCM-LoRA) free their space.
@@ -101,12 +103,14 @@ class ImageGenEngine(private val context: Context) {
             var done = 0L
             _downloads.update { it + (choice to DownloadProgress(0L, total)) }
             val result = runCatching {
-                if (org.fossistant.assistant.FossistantApp.downloadOverWifiOnly &&
-                    !ModelDownloadManager.isOnUnmeteredNetwork(context)
-                ) {
-                    _downloads.update { it + (choice to DownloadProgress(0L, total, "Waiting for Wi-Fi…")) }
+                // Asked again before every file: Wi-Fi may be gone by the time the next one starts.
+                suspend fun waitForWifiIfAsked() {
+                    if (!org.fossistant.assistant.FossistantApp.downloadOverWifiOnly ||
+                        ModelDownloadManager.isOnUnmeteredNetwork(context)
+                    ) return
+                    _downloads.update { it + (choice to DownloadProgress(done, total, "Waiting for Wi-Fi…")) }
                     ModelDownloadManager.awaitUnmeteredNetwork(context)
-                    _downloads.update { it + (choice to DownloadProgress(0L, total)) }
+                    _downloads.update { it + (choice to DownloadProgress(done, total)) }
                 }
                 val needed = missingBytes(choice) + 300L * 1024 * 1024
                 val free = runCatching { android.os.StatFs(modelDir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
@@ -116,6 +120,7 @@ class ImageGenEngine(private val context: Context) {
                     )
                 }
                 for (file in missing) {
+                    waitForWifiIfAsked()
                     downloadFile(file) { bytes -> _downloads.update { it + (choice to DownloadProgress(done + bytes, total)) } }
                     done += file.sizeBytes
                 }
@@ -144,11 +149,26 @@ class ImageGenEngine(private val context: Context) {
         strength: Float = 0.6f,
         seed: Long = System.nanoTime() and 0x7fffffffL,
         onStep: StepListener? = null
-    ): File = generateLock.withLock {
+    ): GeneratedImage = try {
+        generateLocked(choice, prompt, initImage, strength, seed, onStep)
+    } finally {
+        // Also after a cancelled or failed picture, or the loaded model would stay in memory for good.
+        scheduleIdleFree()
+    }
+
+    private suspend fun generateLocked(
+        choice: ImageGenModelChoice,
+        prompt: String,
+        initImage: Bitmap?,
+        strength: Float,
+        seed: Long,
+        onStep: StepListener?
+    ): GeneratedImage = generateLock.withLock {
         idleFreeJob?.cancel()
+        cancelRequested = false
         withContext(Dispatchers.IO) {
             require(isReady(choice)) { "${choice.displayName} isn't downloaded yet" }
-            ensureLoaded(choice)
+            loadLibrary()
             val (width, height) = initImage?.let { sizeFor(it.width, it.height) } ?: (512 to 512)
             val initRgb = initImage?.let { src ->
                 if (src.width == width && src.height == height) {
@@ -163,51 +183,86 @@ class ImageGenEngine(private val context: Context) {
                 }
             }
             val effectivePrompt = cleanAndEnrichPrompt(prompt)
-            val rgb = nativeGenerate(
-                handle, effectivePrompt, NEGATIVE_PROMPT, width, height,
-                choice.steps, choice.cfgScale, seed, choice.sampler, choice.scheduler,
-                null, 1f,
-                initRgb, strength, null, onStep
-            )
-            coroutineContext.ensureActive()
-            if (rgb == null || rgb.size != width * height * 3) {
-                throw IllegalStateException("Image generation failed: " + nativeRecentLog().lines().lastOrNull { it.isNotBlank() }.orEmpty())
+            val threads = cpuThreads()
+            val job = coroutineContext[Job]
+            fun stopIfCancelled() {
+                job?.ensureActive()
+                if (cancelRequested) throw kotlinx.coroutines.CancellationException("Picture stopped")
             }
-            val bitmap = fromRgb(rgb, width, height)
+            val outcome = ImageGenSpeedTest.run(
+                store = history,
+                setting = org.fossistant.assistant.FossistantApp.primaryHardwareBackend,
+                cpuThreads = threads,
+                isTextToImage = initRgb == null
+            ) { plan ->
+                val started = SystemClock.elapsedRealtime()
+                if (plan.measure) freeHandle()
+                val freshLoad = ensureLoaded(choice, plan.useGpu, threads)
+                stopIfCancelled()
+                val rgb = nativeGenerate(
+                    handle, effectivePrompt, NEGATIVE_PROMPT, width, height,
+                    choice.steps, choice.cfgScale, seed, choice.sampler, choice.scheduler,
+                    null, 1f,
+                    initRgb, strength, null, onStep
+                )
+                stopIfCancelled()
+                val problem = when {
+                    rgb == null || rgb.size != width * height * 3 ->
+                        "Image generation failed: " + nativeRecentLog().lines().lastOrNull { it.isNotBlank() }.orEmpty()
+                    isUsingGpu && ImageGenSpeedTest.looksBlank(rgb) -> "The GPU returned an empty picture"
+                    else -> null
+                }
+                if (rgb == null || problem != null) {
+                    AppLogger.w(TAG, "${if (isUsingGpu) "GPU" else "CPU"}: $problem")
+                    freeHandle()
+                    throw IllegalStateException(problem)
+                }
+                val ms = SystemClock.elapsedRealtime() - started
+                AppLogger.i(TAG, "Picture in $ms ms on the ${if (isUsingGpu) "GPU" else "CPU ($threads threads)"}, model ${if (freshLoad) "loaded" else "kept"}")
+                ImageGenSpeedTest.Drawn(rgb, isUsingGpu, freshLoad, ms)
+            }
+            val bitmap = fromRgb(outcome.value, width, height)
             val out = File(outputDir, "image_${System.currentTimeMillis()}.png")
             try {
                 FileOutputStream(out).use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
             } finally {
                 bitmap.recycle()
             }
-            out
+            GeneratedImage(out, outcome.summary)
         }
-    }.also { scheduleIdleFree() }
+    }
+
+    /** The user picked a processor again in Settings: a GPU that had failed gets another chance. */
+    fun retryGpu() {
+        scope.launch { history.setStrikes(0) }
+    }
 
     fun cancelGeneration() {
+        cancelRequested = true
         if (libraryLoaded) nativeCancel()
     }
 
     fun release() {
         idleFreeJob?.cancel()
-        scope.launch { generateLock.withLock { freeHandle() } }
+        scope.launch { freeForGood() }
     }
 
-    private fun ensureLoaded(choice: ImageGenModelChoice) {
+    /** Performance + mid cores on 8-core mobile chips for faster CPU GEMM; respects limitCompute. */
+    private fun cpuThreads() = if (org.fossistant.assistant.FossistantApp.limitCompute) {
+        2
+    } else {
+        (Runtime.getRuntime().availableProcessors() - 2).coerceIn(4, 6)
+    }
+
+    /** Returns true when the model had to be loaded, false when the loaded one fits. */
+    private fun ensureLoaded(choice: ImageGenModelChoice, wantGpu: Boolean, threads: Int): Boolean {
         val wantTiny = choice.tinyVaeFile != null
-        val wantGpu = org.fossistant.assistant.FossistantApp.primaryHardwareBackend !=
-            org.fossistant.assistant.model.HardwareInferenceBackend.CPU
-        if (handle != 0L && loadedChoice == choice && loadedWithTinyVae == wantTiny && loadedUseGpu == wantGpu) return
+        if (handle != 0L && loadedChoice == choice && loadedWithTinyVae == wantTiny && isUsingGpu == wantGpu && loadedThreads == threads) {
+            return false
+        }
         freeHandle()
-        loadLibrary()
         val model = fileFor(choice.files.first()).absolutePath
         val taesd = choice.tinyVaeFile?.let { File(modelDir, it).absolutePath }
-        // Performance + mid cores on 8-core mobile chips for faster CPU GEMM; respect limitCompute.
-        val threads = if (org.fossistant.assistant.FossistantApp.limitCompute) {
-            2
-        } else {
-            (Runtime.getRuntime().availableProcessors() - 2).coerceIn(4, 6)
-        }
         handle = nativeLoad(model, taesd, threads, wantGpu)
         if (handle == 0L) {
             throw IllegalStateException("Couldn't load ${choice.displayName}: " + nativeRecentLog().lines().lastOrNull { it.isNotBlank() }.orEmpty())
@@ -215,7 +270,8 @@ class ImageGenEngine(private val context: Context) {
         isUsingGpu = runCatching { nativeIsUsingGpu(handle) }.getOrDefault(false)
         loadedChoice = choice
         loadedWithTinyVae = wantTiny
-        loadedUseGpu = wantGpu
+        loadedThreads = threads
+        return true
     }
 
     private fun freeHandle() {
@@ -224,15 +280,20 @@ class ImageGenEngine(private val context: Context) {
         isUsingGpu = false
         loadedChoice = null
         loadedWithTinyVae = null
-        loadedUseGpu = null
     }
 
     private fun scheduleIdleFree() {
         idleFreeJob?.cancel()
         idleFreeJob = scope.launch {
             delay(IDLE_FREE_MS)
-            generateLock.withLock { freeHandle() }
+            freeForGood()
         }
+    }
+
+    private suspend fun freeForGood() {
+        generateLock.withLock { freeHandle() }
+        // Not when the next picture is already waiting for its turn.
+        if (!generateLock.isLocked) onFreed()
     }
 
     private suspend fun downloadFile(file: ImageGenFile, onBytes: (Long) -> Unit) {

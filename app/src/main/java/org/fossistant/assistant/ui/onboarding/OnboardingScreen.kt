@@ -204,7 +204,7 @@ private fun WelcomeStep(uiState: AssistantUiState) {
         Spacer(Modifier.height(22.dp))
         InfoCard(Icons.Default.Lock, "Nothing leaves your phone", "The AI model and Whisper run on your phone's GPU and CPU. No account, no cloud, no tracking.")
         InfoCard(Icons.Default.Mic, "Talk or type", "Speak naturally in ${SupportedLanguage.entries.size - 1} languages, interrupt mid-sentence, or chat by text.")
-        InfoCard(Icons.Default.CheckCircle, "Works offline", "Only web search and downloads use the internet, and only when you ask.")
+        InfoCard(Icons.Default.CheckCircle, "Works offline", "The internet is only used for things you ask for, like web search, weather and downloads, and for a daily update check you can turn off in Settings.")
     }
 }
 
@@ -294,10 +294,9 @@ private fun LanguageStep(
 private fun ModelStep(uiState: AssistantUiState, viewModel: AssistantViewModel) {
     val context = LocalContext.current
     val progress = uiState.modelDownload
-    // What the user tapped here; it becomes the app's model once it's on the phone.
-    var picked by rememberSaveable { mutableStateOf(progress.model?.takeIf { progress.isActive } ?: uiState.primaryModelChoice) }
+    val model = uiState.primaryModelChoice
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-        viewModel.startModelDownload(picked)
+        viewModel.startModelDownload(model)
     }
     val startDownloadWithNotification: () -> Unit = {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -305,32 +304,24 @@ private fun ModelStep(uiState: AssistantUiState, viewModel: AssistantViewModel) 
         ) {
             notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            viewModel.startModelDownload(picked)
+            viewModel.startModelDownload(model)
         }
     }
-    val busy = progress.isActive || uiState.isGemmaLoadingMemory
-    val ready = remember(picked, progress.phase, uiState.primaryModelChoice) { viewModel.areModelsReady(picked) } && !progress.isActive
-    val toDownload = remember(picked, progress.phase) { viewModel.modelBytesToDownload(picked) }
+    val ready = remember(progress.phase, uiState.isGemmaLoadingMemory) { viewModel.areModelsReady(model) } && !progress.isActive
+    val toDownload = remember(progress.phase) { viewModel.modelBytesToDownload(model) }
     val free = remember(progress.phase) { viewModel.freeStorageBytes() }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        StepTitle("On-device AI", "Pick the model that answers your questions. Whisper understands your voice. You can switch any time in Settings > AI Model.")
-        PrimaryLlmModel.entries.forEach { model ->
-            ModelCard(
-                model = model,
-                moodTheme = uiState.moodTheme,
-                selected = model == picked,
-                status = if (viewModel.isModelOnPhone(model)) "On this phone" else ModelDownloadManager.formatBytes(model.downloadSizeBytes),
-                modifier = Modifier
-                    .padding(vertical = 5.dp)
-                    .clickable(enabled = !busy) {
-                        picked = model
-                        if (viewModel.isModelOnPhone(model)) viewModel.switchPrimaryModel(model) else viewModel.rememberModelForSetup(model)
-                    }
-            )
-        }
+        StepTitle("On-device AI", "${model.displayName} answers your questions and Whisper understands your voice. Both run on this phone.")
+        ModelCard(
+            model = model,
+            moodTheme = uiState.moodTheme,
+            selected = true,
+            status = if (viewModel.isModelOnPhone(model)) "On this phone" else ModelDownloadManager.formatBytes(model.downloadSizeBytes),
+            modifier = Modifier.padding(vertical = 5.dp)
+        )
         if (ready) {
-            InfoCard(Icons.Default.CheckCircle, "Models are ready", "${picked.displayName} and speech recognition are stored on this phone.")
+            InfoCard(Icons.Default.CheckCircle, "Models are ready", "${model.displayName} and speech recognition are stored on this phone.")
             return@Column
         }
         InfoCard(

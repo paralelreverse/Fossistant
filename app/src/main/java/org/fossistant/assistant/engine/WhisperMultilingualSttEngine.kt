@@ -376,6 +376,9 @@ class WhisperMultilingualSttEngine(
                     tempFile.renameTo(targetFile)
                     return targetFile
                 }
+            } catch (_: java.io.FileNotFoundException) {
+                // This APK doesn't carry the model (slim build); the caller says what to do about it.
+                runCatching { tempFile.delete() }
             } catch (t: Throwable) {
                 _lastError.value = "Failed extracting $targetFilename: ${t.message}"
                 runCatching { tempFile.delete() }
@@ -392,9 +395,10 @@ class WhisperMultilingualSttEngine(
     }
 
     /**
-     * Switches the active Whisper model on the fly (Tiny <-> Base <-> Small Q5_1).
+     * Switches the active Whisper model on the fly (Tiny <-> Base <-> Small Q5_1). [quietIfMissing]: no error
+     * when its file isn't on the phone, for app start, where the chat screen already offers the download.
      */
-    suspend fun switchModel(choice: WhisperModelChoice): Boolean = withContext(ioDispatcher) {
+    suspend fun switchModel(choice: WhisperModelChoice, quietIfMissing: Boolean = false): Boolean = withContext(ioDispatcher) {
         whisperMutex.withLock {
             if (activeModel == choice && sharedWhisperHandle != 0L) {
                 return@withLock true
@@ -408,7 +412,7 @@ class WhisperMultilingualSttEngine(
             _memoryStatus.value = "Loading (${choice.ramBadge})..."
             val modelFile = resolveOrExtractModelFile(choice)
             if (modelFile == null || !modelFile.exists()) {
-                _lastError.value = missingModelMessage(choice)
+                if (!quietIfMissing) _lastError.value = missingModelMessage(choice)
                 _memoryStatus.value = "Missing (${choice.ramBadge})"
                 return@withLock false
             }
@@ -486,7 +490,8 @@ class WhisperMultilingualSttEngine(
         if (org.fossistant.assistant.BuildConfig.BUNDLES_MODELS) {
             "Whisper model (${choice.filename}) not found."
         } else {
-            "${choice.displayName} isn't on this device. Install the full APK once; later slim updates reuse its models."
+            "${choice.displayName} isn't on this phone yet. Tap Download at the top of the chat screen to get it " +
+                "(${ModelDownloadManager.formatBytes(choice.downloadSizeBytes)})."
         }
 
     fun clearError() {

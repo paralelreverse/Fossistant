@@ -1105,16 +1105,16 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             var initBitmap: android.graphics.Bitmap? = null
             try {
                 // Free Gemma weights before loading Stable Diffusion so 8 GB devices don't OOM.
+                app.gemmaPausedForPicture = true
                 app.gemmaEngine.releaseMemory()
                 initBitmap = source?.let { loadAttachmentBitmap(it) }
-                val started = System.currentTimeMillis()
-                val file = app.imageGenEngine.generate(choice, prompt, initImage = initBitmap) { step, steps ->
+                val picture = app.imageGenEngine.generate(choice, prompt, initImage = initBitmap) { step, steps ->
                     post(
                         ChatMessage(id = answerId, isUser = false, text = "$verb with ${choice.displayName}… step $step of $steps", isStreaming = true, modelName = choice.displayName),
                         true
                     )
                 }
-                val seconds = (System.currentTimeMillis() - started) / 1000
+                val file = picture.file
                 val image = MediaAttachment(
                     id = "generated_${file.name}",
                     uriString = file.absolutePath,
@@ -1124,7 +1124,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                     sizeBytes = file.length()
                 )
                 post(
-                    ChatMessage(id = answerId, isUser = false, text = "Here it is (${seconds}s on this phone).", attachments = listOf(image), modelName = choice.displayName),
+                    ChatMessage(id = answerId, isUser = false, text = picture.summary, attachments = listOf(image), modelName = choice.displayName),
                     false
                 )
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1786,6 +1786,35 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    /** The Undo button on a chip: takes the event out of the calendar, or puts the list or reminder back. */
+    fun undoTool(tool: org.fossistant.assistant.model.ToolExecutionResult) {
+        val event = tool.undo
+        val saved = tool.undoSaved
+        if (event == null && saved == null) return
+        viewModelScope.launch {
+            val problem = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                if (event != null) org.fossistant.assistant.tools.CalendarEvents.undo(app, event) else app.features.undoSaved(saved!!)
+            }
+            if (problem != null) {
+                _uiState.update { it.copy(errorMessage = problem) }
+                return@launch
+            }
+            val summary = if (event != null) "The user took this back: \"${event.title}\" is no longer in the calendar."
+            else "The user took this back: \"${saved!!.label}\" is as it was before."
+            fun isThis(other: org.fossistant.assistant.model.ToolExecutionResult) = other.undo == event && other.undoSaved == saved
+            _uiState.update { state ->
+                state.copy(messages = state.messages.map { msg ->
+                    if (msg.toolExecutions.none(::isThis)) msg
+                    else msg.copy(toolExecutions = msg.toolExecutions.map { other ->
+                        if (isThis(other)) other.copy(undo = null, undoSaved = null, undone = true, needsUser = false, summary = summary) else other
+                    })
+                })
+            }
+            app.gemmaEngine.recordExternalTurn(if (event != null) "Undo adding \"${event.title}\" to the calendar" else "Undo the change to \"${saved!!.label}\"", summary)
+            saveCurrentChatSession(_uiState.value.currentChatSessionId, _uiState.value.messages)
+        }
+    }
+
     fun regenerateLastResponse(forceReasoning: Boolean? = null) {
         val current = _uiState.value.messages
         val lastUserIdx = current.indexOfLast { it.isUser }
@@ -2319,7 +2348,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(modelImportRequest = null) }
     }
 
-    /** Copies the picked file for [model] into the app, then switches to it. */
+    /** Copies the picked file for [model] into the app, then loads it. */
     fun importModel(model: PrimaryLlmModel, uri: Uri) {
         _uiState.update { it.copy(modelImportRequest = null, modelImportProgress = 0f) }
         viewModelScope.launch {
@@ -2341,6 +2370,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         FossistantApp.primaryHardwareBackend = backend
         FossistantApp.savePreferences(getApplication())
         app.gemmaEngine.hardwareBackend = backend
+        if (backend != HardwareInferenceBackend.CPU) app.imageGenEngine.retryGpu()
         _uiState.update { it.copy(primaryHardwareBackend = backend) }
         viewModelScope.launch {
             app.gemmaEngine.releaseMemory()
@@ -2376,63 +2406,36 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     /**
-     * Downloads [model] (by default the one whose download failed, else the current one) and Whisper if they're
-     * missing, then loads them, so LiteRT builds this phone's GPU programs now and not on the first question.
+     * Downloads [model] and Whisper if they're missing, then loads them, so LiteRT builds this phone's GPU programs now and not on the first question.
      */
-    fun startModelDownload(model: PrimaryLlmModel = failedDownload() ?: FossistantApp.primaryModelChoice) {
+    fun startModelDownload(model: PrimaryLlmModel = FossistantApp.primaryModelChoice) {
         app.modelDownloads.start(
             model = model,
             whisper = FossistantApp.whisperModelChoice,
             wifiOnly = FossistantApp.downloadOverWifiOnly
         ) {
-            // The app switches, not this screen, so it also happens when the download ends in the background.
+            // The app loads it, not this screen, so it also happens when the download ends in the background.
             if (!app.switchPrimaryModel(model)) {
-                throw IllegalStateException(
-                    if (app.gemmaEngine.activeModel != model) stillAnsweringMessage(model)
-                    else "${model.displayName} couldn't start: ${app.gemmaEngine.lastEngineError}"
-                )
+                throw IllegalStateException("${model.displayName} couldn't start: ${app.gemmaEngine.lastEngineError}")
             }
         }
     }
 
-    private fun stillAnsweringMessage(model: PrimaryLlmModel) =
-        "${app.gemmaEngine.activeModel.displayName} was still answering, so it wasn't switched to ${model.displayName}. Try again."
-
-    private fun failedDownload(): PrimaryLlmModel? =
-        app.modelDownloads.progress.value.takeIf { it.phase == org.fossistant.assistant.engine.ModelDownloadManager.Phase.ERROR }?.model
-
     fun cancelModelDownload() = app.modelDownloads.cancel()
 
-    // ---- Choosing the language model (Settings > AI Model) ----
+    // ---- The language model (Settings > AI Model) ----
 
     /** [model] can be used right away: on the phone, or inside this APK. */
     fun isModelOnPhone(model: PrimaryLlmModel): Boolean = app.gemmaEngine.isModelAvailable(model)
 
-    /**
-     * Any model on the phone but the one in use, and any half-finished download. A model inside this APK would be
-     * unpacked again on the next start, so deleting it frees nothing.
-     */
+    /** A half-finished download can be thrown away; the finished model is needed to answer at all. */
     fun canDeleteModel(model: PrimaryLlmModel): Boolean =
-        modelBytesOnPhone(model) > 0L &&
-            (model != FossistantApp.primaryModelChoice || !app.modelDownloads.isPrimaryReady(model)) &&
+        modelBytesOnPhone(model) > 0L && !app.modelDownloads.isPrimaryReady(model) &&
             !org.fossistant.assistant.util.BundledModels.contains(getApplication(), model.filename)
 
     fun modelBytesOnPhone(model: PrimaryLlmModel): Long = app.modelDownloads.bytesOnPhone(model)
 
     fun modelBytesMissing(model: PrimaryLlmModel): Long = app.modelDownloads.primaryMissingBytes(model)
-
-    /** Uses [model]: switches at once when it's on the phone, otherwise downloads it first. The chat stays. */
-    fun chooseModel(model: PrimaryLlmModel) {
-        if (isModelOnPhone(model)) switchPrimaryModel(model) else startModelDownload(model)
-    }
-
-    /** Setup, before any model is on the phone: remembers the pick, so "Later" downloads that one too. */
-    fun rememberModelForSetup(model: PrimaryLlmModel) {
-        if (isModelOnPhone(FossistantApp.primaryModelChoice) || app.modelDownloads.isRunning) return
-        FossistantApp.primaryModelChoice = model
-        app.gemmaEngine.activeModel = model
-        FossistantApp.savePreferences(getApplication())
-    }
 
     fun deleteModel(model: PrimaryLlmModel) {
         if (canDeleteModel(model)) app.modelDownloads.delete(model)
@@ -2462,7 +2465,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                 isGemmaLoadingMemory = true,
                 isGenerating = false,
                 isReasoning = false,
-                gemmaMemoryStatus = "Switching to ${model.displayName}..."
+                gemmaMemoryStatus = "Loading ${model.displayName}..."
             )
         }
         viewModelScope.launch {
@@ -2470,13 +2473,13 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             try {
                 val success = app.switchPrimaryModel(model)
                 if (!success) {
-                    err = if (app.gemmaEngine.activeModel != model) stillAnsweringMessage(model) else app.gemmaEngine.lastEngineError
+                    err = app.gemmaEngine.lastEngineError
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                org.fossistant.assistant.util.AppLogger.e("AssistantViewModel", "Model switch failed for ${model.displayName}", t)
-                err = "Couldn't switch to ${model.displayName}: ${t.message}"
+                org.fossistant.assistant.util.AppLogger.e("AssistantViewModel", "Loading failed for ${model.displayName}", t)
+                err = "Couldn't load ${model.displayName}: ${t.message}"
             } finally {
                 val isLoaded = app.gemmaEngine.isNativeModelLoaded
                 val memStatus = app.gemmaEngine.memoryStatus.value

@@ -235,7 +235,7 @@ class MultimodalChunkProcessor(
             }
 
             val maxOutSamples = (maxSeconds.coerceIn(1, 600)) * 16_000
-            val out = java.util.ArrayList<Short>(minOf(maxOutSamples, 16_000 * 30))
+            val out = SampleBuffer(minOf(maxOutSamples, 16_000 * 30))
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
@@ -319,9 +319,7 @@ class MultimodalChunkProcessor(
                     }
                 }
             }
-            val result = ShortArray(out.size)
-            for (i in out.indices) result[i] = out[i]
-            result
+            out.toShortArray()
         } catch (_: Throwable) {
             ShortArray(0)
         } finally {
@@ -403,6 +401,20 @@ class MultimodalChunkProcessor(
         } catch (_: Throwable) {
             null
         }
+    }
+
+    /** Growing 16-bit sample list: a boxed list needs about 80 MB for four minutes of audio, this one 8 MB. */
+    private class SampleBuffer(capacity: Int) {
+        private var data = ShortArray(capacity.coerceAtLeast(16))
+        var size = 0
+            private set
+
+        fun add(sample: Short) {
+            if (size == data.size) data = data.copyOf(size * 2)
+            data[size++] = sample
+        }
+
+        fun toShortArray(): ShortArray = data.copyOf(size)
     }
 
     private fun readCappedStream(ctx: Context, uri: Uri, maxBytes: Long): ByteArray? =

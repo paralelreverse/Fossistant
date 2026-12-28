@@ -109,7 +109,7 @@ class SystemControls(private val context: Context?) {
         val max = am.getStreamMaxVolume(stream).coerceAtLeast(1)
         val current = am.getStreamVolume(stream) * 100 / max
         val target = relativePercent(v, current) ?: return ToolExecutionResult("system_setting", false, "Say a volume from 0 to 100, or +20 / -20.")
-        am.setStreamVolume(stream, (target * max / 100).coerceIn(0, max), AudioManager.FLAG_SHOW_UI)
+        am.setStreamVolume(stream, volumeStep(target, am.getStreamVolume(stream), max, isRelative(v)), AudioManager.FLAG_SHOW_UI)
         return ToolExecutionResult("system_setting", true, "$label volume set to $target%.", displayDetail = "$label volume $target%")
     }
 
@@ -215,10 +215,35 @@ class SystemControls(private val context: Context?) {
                 s == "max" || s == "full" || s == "maximum" -> 100
                 s == "min" || s == "minimum" || s == "lowest" -> 0
                 s == "half" -> 50
+                s == "mute" || s == "muted" -> 0
+                s in LOUDER_WORDS -> current + 15
+                s in QUIETER_WORDS -> current - 15
                 s.startsWith("+") -> s.drop(1).trim().toIntOrNull()?.let { current + it }
                 s.startsWith("-") -> s.drop(1).trim().toIntOrNull()?.let { current - it }
                 else -> s.toIntOrNull()
             }?.coerceIn(0, 100)
+        }
+
+        private val LOUDER_WORDS = setOf("up", "louder", "higher", "increase", "raise", "more", "brighter")
+        private val QUIETER_WORDS = setOf("down", "quieter", "softer", "lower", "decrease", "reduce", "less", "dimmer")
+
+        fun isRelative(v: String): Boolean = v.trim().lowercase().let {
+            it.startsWith("+") || it.startsWith("-") || it in LOUDER_WORDS || it in QUIETER_WORDS
+        }
+
+        /**
+         * The volume step for [targetPercent] on a stream with [max] steps (often only 7). Rounded, never silent
+         * unless 0% was asked, and a [relative] change always moves at least one step.
+         */
+        fun volumeStep(targetPercent: Int, currentStep: Int, max: Int, relative: Boolean): Int {
+            val step = Math.round(targetPercent * max / 100f).coerceIn(if (targetPercent > 0) 1 else 0, max)
+            if (!relative || step != currentStep) return step
+            val currentPercent = currentStep * 100 / max
+            return when {
+                targetPercent > currentPercent -> (currentStep + 1).coerceAtMost(max)
+                targetPercent < currentPercent -> (currentStep - 1).coerceAtLeast(0)
+                else -> step
+            }
         }
 
         /** `30`, `30s`, `30 seconds`, `2 min`, `2 minutes`, `1h` -> seconds. */

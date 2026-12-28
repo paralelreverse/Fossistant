@@ -43,9 +43,11 @@ import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -57,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -74,6 +77,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
+import org.fossistant.assistant.ui.matchSystemBars
 import kotlinx.coroutines.launch
 import org.fossistant.assistant.FossistantApp
 import org.fossistant.assistant.features.HealthData
@@ -88,6 +93,7 @@ internal enum class ToolScreen(val title: String) {
     INTERPRETER("Interpreter"),
     RECORDER("Record"),
     NOTES("Notes & lists"),
+    REMINDERS("Reminders"),
     TASKS("Scheduled tasks"),
     RESEARCH("Deep Research"),
     SKILLS("Skills"),
@@ -130,6 +136,7 @@ class FeaturesActivity : ComponentActivity() {
                     surface = palette.card
                 )
             }
+            SideEffect { matchSystemBars(palette.isLight, palette.background) }
             CompositionLocalProvider(LocalFeaturePalette provides palette) {
                 MaterialTheme(colorScheme = colorScheme) {
                     var screen by rememberSaveable { mutableStateOf(startScreen) }
@@ -149,6 +156,7 @@ class FeaturesActivity : ComponentActivity() {
                                 ToolScreen.INTERPRETER -> InterpreterScreen()
                                 ToolScreen.RECORDER -> RecorderScreen(::openChatWithPrompt)
                                 ToolScreen.NOTES -> NotesScreen(::openChatWithPrompt)
+                                ToolScreen.REMINDERS -> RemindersScreen()
                                 ToolScreen.TASKS -> TasksScreen()
                                 ToolScreen.RESEARCH -> ResearchScreen { question ->
                                     FossistantApp.pendingResearchQuestion = question
@@ -298,6 +306,28 @@ internal fun SectionText(text: String, modifier: Modifier = Modifier) {
     Text(text, color = TextSecondary, fontSize = 13.sp, lineHeight = 18.sp, modifier = modifier)
 }
 
+/**
+ * A dialog with something to type in. It makes room for the keyboard, so Save and Cancel stay visible; [text]
+ * has to scroll when it can get long.
+ */
+@Composable
+internal fun EditorDialog(
+    onDismissRequest: () -> Unit,
+    title: @Composable () -> Unit,
+    text: @Composable () -> Unit,
+    confirmButton: @Composable () -> Unit,
+    dismissButton: (@Composable () -> Unit)? = null
+) = AlertDialog(
+    onDismissRequest = onDismissRequest,
+    modifier = Modifier.imePadding(),
+    containerColor = Card,
+    title = title,
+    text = text,
+    confirmButton = confirmButton,
+    dismissButton = dismissButton,
+    properties = DialogProperties(decorFitsSystemWindows = false)
+)
+
 @Composable
 internal fun FieldColors() = OutlinedTextFieldDefaults.colors(
     focusedTextColor = TextPrimary,
@@ -338,6 +368,7 @@ private fun HubScreen(onOpen: (ToolScreen) -> Unit) {
         HubEntry(ToolScreen.INTERPRETER, Icons.Default.Translate, "Two people, two languages: speak and hear each other translated."),
         HubEntry(ToolScreen.RECORDER, Icons.Default.Mic, "Record a meeting or lecture. Transcribed, playable, and summarized on your phone."),
         HubEntry(ToolScreen.NOTES, Icons.Default.Description, "Offline notes and interactive checklists saved privately on your phone."),
+        HubEntry(ToolScreen.REMINDERS, Icons.Default.Notifications, "Rings at a time you choose, once or repeating, with Done and Snooze."),
         HubEntry(ToolScreen.TASKS, Icons.Default.Schedule, "Morning brief, notification triage, and requests that run on a schedule."),
         HubEntry(ToolScreen.RESEARCH, Icons.Default.Search, "Searches several sources, reads them and writes a cited report."),
         HubEntry(ToolScreen.SKILLS, Icons.Default.AutoAwesome, "Saved instructions that kick in when you say a phrase."),

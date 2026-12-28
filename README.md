@@ -2,12 +2,16 @@
 
 An on-device Android assistant. Everything runs on the phone: Gemma 4 E2B (LiteRT-LM, with Multi-Token
 Prediction) understands what you say in any of its languages and calls the phone's tools itself, and Whisper
-turns speech into text. LFM3-VL 2B is a second model you can switch to in Settings > AI Model. No account and no cloud model. The internet is only used for things like web search,
-weather and the one-time model download.
+turns speech into text. No account and no cloud model. The internet is only used for things like web search,
+weather and the one-time model download, and for a daily check for a new version on GitHub that can be turned
+off in Settings. When there is a new version, the app can download and install it after you tap Update.
 
 ## What it can do
 
 - Voice and text chat, with a wake word and hands-free voice mode
+- Reminders ("remind me Friday at 5 to call Mom"), once or repeating, with Done and Snooze. "What reminders do I have?",
+  "move the dentist one to 6" and "cancel the 5 o'clock reminder" work too, and so do scheduled tasks
+- Offline notes and checklists: "add eggs to my shopping list", "tick off milk", with Undo
 - Phone actions through tools: alarms and timers, calls and texts (after you confirm), calendar, notes,
   navigation, smart home (Home Assistant), weather and web search
 - Media control for whatever app is playing: play, pause, skip, seek, shuffle, repeat, speed, like
@@ -18,30 +22,34 @@ weather and the one-time model download.
   (some need Fossistant's accessibility service or "Modify system settings", which the app asks for)
 - What your installed apps offer: Fossistant reads every app's shortcuts and App Actions and gives Gemma
   the whole list, so it can run them directly
-- On-device image generation (DreamShaper 8 LCM through stable-diffusion.cpp, downloaded when first used)
+- On-device image generation (DreamShaper 8 LCM through stable-diffusion.cpp, downloaded when first used). It tries
+  both the phone's GPU and CPU and keeps the faster one
 - Voluntary crash reports: after a crash, the app asks whether to email the report. Nothing is sent
   without that.
 
 ## Building
 
-Requirements: JDK 21 (plus JDK 25 to run the unit tests), the Android SDK (platform 35) and an arm64 phone with 8 GB of RAM or more.
+Requirements: JDK 21, the Android SDK (platform 35) and an arm64 phone with 8 GB of RAM or more. The unit tests
+also need a JDK 25 (Android Studio includes one).
 
 ```bash
 ./gradlew assembleSlimDebug
 ```
 
-The **slim** build has no models inside. On first launch, the setup downloads the model you pick (Gemma 4 E2B,
-2.5 GB, or LFM3-VL 2B, 1.8 GB; both checked against a pinned SHA-256) and Whisper into the app's private storage.
+The **slim** build has no models inside. On first launch, the setup downloads Gemma 4 E2B (2.5 GB, checked
+against a pinned SHA-256) and Whisper into the app's private storage.
 
 Optional build properties (in `gradle.properties` or as `-P`):
 
-- `gemmaModelUrl=https://...` and `lfm3ModelUrl=https://...`: mirrors for the model downloads. They are still
-  checked against the pinned hashes.
+- `gemmaModelUrl=https://...`: a mirror for the Gemma download. It is still checked against the pinned hash.
+
+Voluntary crash reports are addressed to the project mailbox, fossistant@tutamail.com (set in
+`CrashReporter.kt`). The user's own email app opens with the report, so nothing is sent without them.
 
 ### Native libraries
 
 The prebuilt JNI libraries are in `app/src/main/jniLibs`. To rebuild them, fetch the exact native sources
-used (llama.cpp with Fossistant's patch, whisper.cpp, stable-diffusion.cpp, Vulkan headers):
+used (whisper.cpp, stable-diffusion.cpp, Vulkan headers):
 
 ```bash
 ./scripts/fetch-third-party.sh
@@ -50,7 +58,7 @@ used (llama.cpp with Fossistant's patch, whisper.cpp, stable-diffusion.cpp, Vulk
 ## Licence
 
 Apache License 2.0, see [LICENSE](LICENSE). Models and third-party libraries keep their own licences
-(Gemma Terms of Use, the LFM Open License for LFM3-VL, MIT for llama.cpp, whisper.cpp and stable-diffusion.cpp, and others).
+(Gemma Terms of Use, MIT for whisper.cpp and stable-diffusion.cpp, and others).
 
 ## Warning
 
